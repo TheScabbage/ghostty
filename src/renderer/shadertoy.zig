@@ -7,6 +7,7 @@ const spvcross = @import("spirv_cross");
 const configpkg = @import("../config.zig");
 const compat_file = @import("../lib/compat/file.zig");
 const global = @import("../global.zig");
+const ScrollAnim = @import("scroll_anim.zig");
 
 const log = std.log.scoped(.shadertoy);
 
@@ -39,6 +40,11 @@ pub const Uniforms = extern struct {
     cursor_text: [4]f32 align(16),
     selection_foreground_color: [4]f32 align(16),
     selection_background_color: [4]f32 align(16),
+    // Smooth scrolling. The int goes last: std140 would pack it into
+    // the tail of the vec3 above, which an align(16) field can't match.
+    scroll_region: [ScrollAnim.max_regions][4]f32 align(16),
+    scroll_offset: [ScrollAnim.max_regions][4]f32 align(16),
+    scroll_region_count: i32 align(4),
 };
 
 /// The target to load shaders for.
@@ -360,6 +366,7 @@ test "custom shader selection uniform layout matches compiled GLSL" {
     const src = try testGlslZ(testing.allocator,
         \\void mainImage(out vec4 color, in vec2 pixel) {
         \\    color = vec4(iSelectionForegroundColor + iSelectionBackgroundColor, 1.0);
+        \\    color += iScrollRegion[0] + iScrollOffset[0] + float(iScrollRegionCount);
         \\}
     );
     defer testing.allocator.free(src);
@@ -403,6 +410,9 @@ test "custom shader selection uniform layout matches compiled GLSL" {
     inline for (.{
         .{ "selection_foreground_color", "iSelectionForegroundColor" },
         .{ "selection_background_color", "iSelectionBackgroundColor" },
+        .{ "scroll_region", "iScrollRegion" },
+        .{ "scroll_offset", "iScrollOffset" },
+        .{ "scroll_region_count", "iScrollRegionCount" },
     }) |field| {
         var found = false;
         for (0..c.spvc_type_get_num_member_types(typ)) |i| {
@@ -489,6 +499,28 @@ test "shadertoy to glsl" {
     // log.warn("glsl={s}", .{glsl});
 }
 
+test "smooth scroll shader compiles to msl and glsl" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const src = try testGlslZ(alloc, smooth_scroll);
+    defer alloc.free(src);
+
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    try spirvFromGlsl(&buf.writer, null, src);
+
+    var spvlist: std.array_list.Aligned(u8, .of(u32)) = .empty;
+    defer spvlist.deinit(alloc);
+    try spvlist.appendSlice(alloc, buf.written());
+
+    const msl = try mslFromSpv(alloc, spvlist.items);
+    defer alloc.free(msl);
+    const glsl = try glslFromSpv(alloc, spvlist.items);
+    defer alloc.free(glsl);
+}
+
 const test_crt = @embedFile("shaders/test_shadertoy_crt.glsl");
+const smooth_scroll = @embedFile("shaders/smooth_scroll.glsl");
 const test_invalid = @embedFile("shaders/test_shadertoy_invalid.glsl");
 const test_focus = @embedFile("shaders/test_shadertoy_focus.glsl");

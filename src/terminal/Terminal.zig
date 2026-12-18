@@ -67,6 +67,23 @@ height_px: u32 = 0,
 /// The current scrolling region.
 scrolling_region: ScrollingRegion,
 
+/// Whether scrolls are recorded into `scroll_events`. The renderer turns
+/// this on only when something consumes the events (custom shaders), so
+/// the scroll hot paths pay a single branch otherwise.
+scroll_events_enabled: bool = false,
+
+/// Scrolls of the active screen since the renderer last drained them,
+/// merged per region so a burst of scrolls between two frames becomes
+/// one entry.
+scroll_events: [8]ScrollEvent = undefined,
+scroll_events_len: u8 = 0,
+
+/// Set when the renderer must drop all running scroll animations instead
+/// of continuing them: more distinct regions scrolled than fit in
+/// `scroll_events`, or the screen contents were replaced (screen switch,
+/// resize, full reset, erase display).
+scroll_events_reset: bool = false,
+
 /// The last reported pwd, if any.
 pwd: std.ArrayList(u8),
 
@@ -267,6 +284,33 @@ pub const ScrollingRegion = struct {
     // Precondition: right <= cols - 1
     left: size.CellCountInt,
     right: size.CellCountInt,
+};
+
+/// A scroll of a rectangular region of the active screen, recorded so
+/// the renderer can animate it. See `scroll_events`.
+pub const ScrollEvent = struct {
+    /// Inclusive cell bounds of the region that moved (0-indexed).
+    top: size.CellCountInt,
+    bottom: size.CellCountInt,
+    left: size.CellCountInt,
+    right: size.CellCountInt,
+
+    /// Rows the content moved. Positive is up (new lines enter at the
+    /// bottom), negative is down.
+    rows: i32,
+
+    /// Number of rows in the region.
+    pub fn height(self: ScrollEvent) u32 {
+        return @as(u32, self.bottom - self.top) + 1;
+    }
+
+    /// True if both events cover the same cells.
+    pub fn sameRegion(self: ScrollEvent, other: ScrollEvent) bool {
+        return self.top == other.top and
+            self.bottom == other.bottom and
+            self.left == other.left and
+            self.right == other.right;
+    }
 };
 
 /// Terminal-level cursor state shared by all screens.
@@ -3014,6 +3058,52 @@ pub fn tabReset(self: *Terminal) void {
     self.tabstops.reset(TABSTOP_INTERVAL);
 }
 
+/// Record that the scrolling region, from row `top` down to the bottom
+/// margin, moved its content by `rows` (positive is up). Every scroll
+/// operation records exactly once, in the innermost function that moves
+/// the rows.
+inline fn recordScroll(self: *Terminal, top: size.CellCountInt, rows: i32) void {
+    if (!self.scroll_events_enabled) return;
+    self.recordScrollSlow(.{
+        .top = top,
+        .bottom = self.scrolling_region.bottom,
+        .left = self.scrolling_region.left,
+        .right = self.scrolling_region.right,
+        .rows = rows,
+    });
+}
+
+fn recordScrollSlow(self: *Terminal, event: ScrollEvent) void {
+    if (event.rows == 0) return;
+
+    // When the viewport is scrolled back into history the visible rows
+    // don't move, so there's nothing to animate.
+    if (!self.screens.active.viewportIsBottom()) return;
+
+    for (self.scroll_events[0..self.scroll_events_len]) |*ev| {
+        if (ev.sameRegion(event)) {
+            ev.rows +|= event.rows;
+            return;
+        }
+    }
+
+    if (self.scroll_events_len == self.scroll_events.len) {
+        self.scroll_events_reset = true;
+        return;
+    }
+
+    self.scroll_events[self.scroll_events_len] = event;
+    self.scroll_events_len += 1;
+}
+
+/// Drop pending scroll events and tell the renderer to drop any running
+/// scroll animations. Called when the screen contents are replaced
+/// rather than scrolled.
+fn resetScrollEvents(self: *Terminal) void {
+    self.scroll_events_len = 0;
+    self.scroll_events_reset = true;
+}
+
 /// Move the cursor to the next line in the scrolling region, possibly scrolling.
 ///
 /// If the cursor is outside of the scrolling region: move the cursor one line
@@ -3084,6 +3174,14 @@ pub fn index(self: *Terminal) !void {
         if (comptime build_options.kitty_graphics) {
             // Scrolling dirties the images because it updates their placements pins.
             screen.kitty_images.markDirty();
+        }
+
+        // The left/right margin path below goes through scrollUp, which
+        // records the scroll itself.
+        if (self.scrolling_region.left == 0 and
+            self.scrolling_region.right == self.cols - 1)
+        {
+            self.recordScroll(self.scrolling_region.top, 1);
         }
 
         // If our scrolling region is at the top, we create scrollback,
@@ -3470,6 +3568,7 @@ pub fn scrollUp(self: *Terminal, count: usize) !void {
         // Clamp count to the scroll region height.
         const region_height = self.scrolling_region.bottom + 1;
         const adjusted_count = @min(count, region_height);
+        self.recordScroll(0, @intCast(adjusted_count));
 
         // TODO: Create an optimized version that can scroll N times
         // This isn't critical because in most cases, scrollUp is used
@@ -3779,6 +3878,7 @@ pub fn insertLines(self: *Terminal, count: usize) void {
     // We can only insert lines up to our remaining lines in the scroll
     // region. So we take whichever is smaller.
     const adjusted_count = @min(count, rem);
+    self.recordScroll(start_y, -@as(i32, @intCast(adjusted_count)));
 
     // Create a new tracked pin which we'll use to navigate the page list
     // so that if we need to adjust capacity it will be properly tracked.
@@ -3964,6 +4064,7 @@ pub fn deleteLines(self: *Terminal, count: usize) void {
     // We can only insert lines up to our remaining lines in the scroll
     // region. So we take whichever is smaller.
     const adjusted_count = @min(count, rem);
+    self.recordScroll(start_y, @intCast(adjusted_count));
 
     // Create a new tracked pin which we'll use to navigate the page list
     // so that if we need to adjust capacity it will be properly tracked.
@@ -4528,6 +4629,13 @@ pub fn eraseDisplay(
     // not currently set.
     const protected = self.screens.active.protected_mode == .iso or protected_req;
 
+    // Clearing the whole display replaces its contents, so a scroll in
+    // progress would slide a blank screen.
+    switch (mode) {
+        .complete, .scroll_complete => self.resetScrollEvents(),
+        else => {},
+    }
+
     switch (mode) {
         .scroll_complete => {
             self.screens.active.scrollClear() catch |err| {
@@ -5012,6 +5120,9 @@ pub fn resize(
     // Screen and scrolling-region invariants require non-zero dimensions.
     // Validate before changing any terminal state.
     if (opts.cols == 0 or opts.rows == 0) return error.InvalidValue;
+
+    // Scroll regions recorded before the resize no longer match the grid.
+    self.resetScrollEvents();
 
     // Pixel geometry and synchronized output are updated on every valid
     // resize attempt, including one that doesn't change the grid dimensions.
@@ -5774,6 +5885,7 @@ pub fn switchScreen(self: *Terminal, key: ScreenSet.Key) !?*Screen {
     // If we're already on the requested screen we do nothing.
     if (self.screens.active_key == key) return null;
     const old = self.screens.active;
+    self.resetScrollEvents();
 
     // We always end hyperlink state when switching screens.
     // We need to do this on the original screen.
@@ -5959,6 +6071,8 @@ pub fn plainStringUnwrapped(self: *Terminal, alloc: Allocator) ![]const u8 {
 /// this will reuse the existing memory. In the latter case, memory may
 /// be wasted (since its unused) but it isn't leaked.
 pub fn fullReset(self: *Terminal) void {
+    self.resetScrollEvents();
+
     // Ensure we're back on primary screen
     self.screens.switchTo(.primary);
 
@@ -20588,4 +20702,209 @@ test "Terminal: row shift into a page with a full hyperlink set" {
         }
         try testing.expectEqual(link_cells_before, link_cells);
     }
+}
+
+test "Terminal: scroll events are not recorded unless enabled" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+
+    t.setTopAndBottomMargin(2, 8);
+    t.setCursorPos(2, 1);
+    t.deleteLines(2);
+    try testing.expectEqual(@as(u8, 0), t.scroll_events_len);
+}
+
+test "Terminal: deleteLines inside margins records a scroll event" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    t.setTopAndBottomMargin(2, 8);
+    t.setCursorPos(3, 1);
+    t.deleteLines(2);
+
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    const ev = t.scroll_events[0];
+    try testing.expectEqual(@as(i32, 2), ev.rows);
+    try testing.expectEqual(@as(size.CellCountInt, 2), ev.top);
+    try testing.expectEqual(@as(size.CellCountInt, 7), ev.bottom);
+    try testing.expectEqual(@as(size.CellCountInt, 0), ev.left);
+    try testing.expectEqual(@as(size.CellCountInt, 9), ev.right);
+}
+
+test "Terminal: scroll events merge per region" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    t.setTopAndBottomMargin(2, 8);
+    t.setCursorPos(2, 1);
+    for (0..3) |_| t.deleteLines(1);
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    try testing.expectEqual(@as(i32, 3), t.scroll_events[0].rows);
+
+    t.insertLines(3);
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    try testing.expectEqual(@as(i32, 0), t.scroll_events[0].rows);
+}
+
+test "Terminal: scrollUp and scrollDown record the scroll region once" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    t.setTopAndBottomMargin(2, 8);
+    try t.scrollUp(2);
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    try testing.expectEqual(@as(i32, 2), t.scroll_events[0].rows);
+    try testing.expectEqual(@as(size.CellCountInt, 1), t.scroll_events[0].top);
+    try testing.expectEqual(@as(size.CellCountInt, 7), t.scroll_events[0].bottom);
+
+    t.scrollDown(5);
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    try testing.expectEqual(@as(i32, -3), t.scroll_events[0].rows);
+}
+
+test "Terminal: scrollUp into scrollback records a scroll event" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    try t.scrollUp(2);
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    try testing.expectEqual(@as(i32, 2), t.scroll_events[0].rows);
+    try testing.expectEqual(@as(size.CellCountInt, 0), t.scroll_events[0].top);
+    try testing.expectEqual(@as(size.CellCountInt, 9), t.scroll_events[0].bottom);
+}
+
+test "Terminal: scroll with left and right margins records the margins" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    t.modes.set(.enable_left_and_right_margin, true);
+    t.setTopAndBottomMargin(2, 8);
+    t.setLeftAndRightMargin(3, 6);
+    t.setCursorPos(8, 3);
+    try t.index();
+
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    const ev = t.scroll_events[0];
+    try testing.expectEqual(@as(i32, 1), ev.rows);
+    try testing.expectEqual(@as(size.CellCountInt, 1), ev.top);
+    try testing.expectEqual(@as(size.CellCountInt, 7), ev.bottom);
+    try testing.expectEqual(@as(size.CellCountInt, 2), ev.left);
+    try testing.expectEqual(@as(size.CellCountInt, 5), ev.right);
+}
+
+test "Terminal: newline on the bottom row records a full screen scroll" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 5, .cols = 5 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    for (0..4) |_| try t.linefeed();
+    try testing.expectEqual(@as(u8, 0), t.scroll_events_len);
+
+    try t.linefeed();
+    try t.linefeed();
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    const ev = t.scroll_events[0];
+    try testing.expectEqual(@as(i32, 2), ev.rows);
+    try testing.expectEqual(@as(size.CellCountInt, 0), ev.top);
+    try testing.expectEqual(@as(size.CellCountInt, 4), ev.bottom);
+}
+
+test "Terminal: newline on the bottom margin records an in-place scroll" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    t.setTopAndBottomMargin(3, 6);
+    t.setCursorPos(6, 1);
+    try t.index();
+
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    const ev = t.scroll_events[0];
+    try testing.expectEqual(@as(i32, 1), ev.rows);
+    try testing.expectEqual(@as(size.CellCountInt, 2), ev.top);
+    try testing.expectEqual(@as(size.CellCountInt, 5), ev.bottom);
+}
+
+test "Terminal: reverseIndex on the top margin records a scroll down" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    t.setTopAndBottomMargin(3, 6);
+    t.setCursorPos(3, 1);
+    t.reverseIndex();
+
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    const ev = t.scroll_events[0];
+    try testing.expectEqual(@as(i32, -1), ev.rows);
+    try testing.expectEqual(@as(size.CellCountInt, 2), ev.top);
+    try testing.expectEqual(@as(size.CellCountInt, 5), ev.bottom);
+}
+
+test "Terminal: no scroll event while the viewport is scrolled back" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 5, .cols = 5 });
+    defer t.deinit(alloc);
+
+    for (0..10) |_| try t.linefeed();
+    t.scroll_events_enabled = true;
+    t.scrollViewport(.{ .delta = -1 });
+    try testing.expect(!t.screens.active.viewportIsBottom());
+
+    try t.linefeed();
+    try testing.expectEqual(@as(u8, 0), t.scroll_events_len);
+}
+
+test "Terminal: switching screens resets scroll events" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    try t.scrollUp(1);
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+
+    try t.switchScreenMode(.@"1049", true);
+    try testing.expectEqual(@as(u8, 0), t.scroll_events_len);
+    try testing.expect(t.scroll_events_reset);
+}
+
+test "Terminal: erase display resets scroll events" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    try t.scrollUp(1);
+    t.eraseDisplay(.complete, false);
+    try testing.expectEqual(@as(u8, 0), t.scroll_events_len);
+    try testing.expect(t.scroll_events_reset);
+}
+
+test "Terminal: too many scroll regions sets reset" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 20, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    for (0..t.scroll_events.len + 1) |i| {
+        t.setCursorPos(i + 1, 1);
+        t.deleteLines(1);
+    }
+    try testing.expectEqual(@as(u8, t.scroll_events.len), t.scroll_events_len);
+    try testing.expect(t.scroll_events_reset);
 }

@@ -3258,6 +3258,20 @@ keybind: Keybinds = .{},
 ///
 ///  * `vec3 iSelectionForegroundColor` - Selection foreground color (RGB).
 ///
+///  * `int iScrollRegionCount` - Number of regions currently animating a
+///    scroll, up to `MAX_SCROLL_REGIONS`.
+///
+///  * `vec4 iScrollRegion[MAX_SCROLL_REGIONS]` - Pixel rects of the
+///    scrolling regions. `xy` is the minimum corner in the same space as
+///    `fragCoord`, and `zw` is the width and height.
+///
+///  * `vec4 iScrollOffset[MAX_SCROLL_REGIONS]` - `x` is how far, in pixels
+///    along `fragCoord.y`, to sample from to draw the matching region's
+///    content where it appears mid-scroll: sample the frame at
+///    `fragCoord + vec2(0, iScrollOffset[i].x)`. It springs back to 0 (see
+///    `scroll-animation-stiffness`). Sign is already adjusted for the
+///    renderer's y direction.
+///
 /// If the shader fails to compile, the shader will be ignored. Any errors
 /// related to shader compilation will not show up as configuration errors
 /// and only show up in the log, since shader compilation happens after
@@ -3287,6 +3301,33 @@ keybind: Keybinds = .{},
 ///
 /// This can be changed at runtime and will affect all open terminals.
 @"custom-shader-animation": CustomShaderAnimation = .true,
+
+/// If `true`, Ghostty leaves the cursor out of the frame it hands to custom
+/// shaders, so a shader can draw it instead. The text under a block cursor
+/// is drawn in its normal color too. The cursor uniforms (`iCurrentCursor`
+/// and friends) still update as usual, and `iCursorVisible` is 0 on any
+/// frame Ghostty would have drawn no cursor (blink off, preedit, cursor
+/// outside the viewport).
+///
+/// This has no effect without a custom shader, and with one nothing draws
+/// the cursor unless a shader does. Smooth scrolling uses it so the moving
+/// text doesn't carry a copy of the cursor.
+@"custom-shader-hide-cursor": bool = false,
+
+/// Stiffness of the spring that smooth scrolling uses to settle a scrolled
+/// region back into place. Higher is faster: with critical damping the
+/// content covers about 90% of the distance in `3.9 / sqrt(stiffness)`
+/// seconds, so the default of 400 settles in about 0.2 seconds.
+///
+/// Smooth scrolling only has a visible effect with a custom shader that
+/// reads the `iScrollRegion` and `iScrollOffset` uniforms (see
+/// `custom-shader`).
+@"scroll-animation-stiffness": f32 = 400,
+
+/// Damping ratio of the smooth scrolling spring. 1 is critically damped:
+/// the fastest settle that never overshoots. Lower values bounce past the
+/// target before settling, higher values approach it more slowly.
+@"scroll-animation-damping": f32 = 1,
 
 /// Bell features to enable if bell support is available in your runtime. Not
 /// all features are available on all runtimes. The format of this is a list of

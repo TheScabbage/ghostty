@@ -22,6 +22,7 @@ const Overlay = @import("Overlay.zig");
 const imagepkg = @import("image.zig");
 const ImageState = imagepkg.State;
 const shadertoy = @import("shadertoy.zig");
+const ScrollAnim = @import("scroll_anim.zig");
 const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
@@ -190,6 +191,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Custom shader uniform values.
         custom_shader_uniforms: shadertoy.Uniforms,
+
+        /// Smooth scrolling offsets passed to custom shaders.
+        scroll_anim: ScrollAnim,
 
         /// Timestamp we rendered out first frame.
         ///
@@ -623,6 +627,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             background_blur: configpkg.Config.BackgroundBlur,
             scroll_to_bottom_on_output: bool,
             custom_shader_animation: configpkg.CustomShaderAnimation,
+            scroll_animation_stiffness: f32,
+            scroll_animation_damping: f32,
+            custom_shader_hide_cursor: bool,
 
             pub fn init(
                 alloc_gpa: Allocator,
@@ -698,6 +705,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .background_blur = config.@"background-blur",
                     .scroll_to_bottom_on_output = config.@"scroll-to-bottom".output,
                     .custom_shader_animation = config.@"custom-shader-animation",
+                    .scroll_animation_stiffness = @max(1, config.@"scroll-animation-stiffness"),
+                    .scroll_animation_damping = @max(0, config.@"scroll-animation-damping"),
+                    .custom_shader_hide_cursor = config.@"custom-shader-hide-cursor",
                     .arena = arena,
                 };
             }
@@ -812,6 +822,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .cursor_text = @splat(0),
                     .selection_background_color = @splat(0),
                     .selection_foreground_color = @splat(0),
+                    .scroll_region = @splat(@splat(0)),
+                    .scroll_offset = @splat(@splat(0)),
+                    .scroll_region_count = 0,
+                },
+                .scroll_anim = .{
+                    .stiffness = options.config.scroll_animation_stiffness,
+                    .damping = options.config.scroll_animation_damping,
                 },
                 .bg_image_buffer = undefined,
 
@@ -1145,6 +1162,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
             };
 
+            // Smooth scrolling redraws on the same cadence while any
+            // region is moving, regardless of the animation config.
+            const scroll_delay: ?u64 = if (self.has_custom_shaders and
+                self.scroll_anim.isAnimating()) draw_interval_ms else null;
+
             // Kitty animations tick during updateFrame; between
             // updates the deadline is absolute on the animation
             // clock, so a stream of draw wakes recomputing this
@@ -1162,14 +1184,19 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 break :kitty @max(next -| now_ms, draw_interval_ms);
             };
 
+            const draw_delay: ?u64 = if (shader_delay) |s|
+                if (scroll_delay) |sc| @min(s, sc) else s
+            else
+                scroll_delay;
+
             // An update wake includes a draw, so it wins ties.
             if (kitty_delay) |k| {
-                if (shader_delay == null or k <= shader_delay.?) {
+                if (draw_delay == null or k <= draw_delay.?) {
                     return .{ .delay_ms = k, .kind = .update };
                 }
             }
 
-            if (shader_delay) |s| return .{ .delay_ms = s, .kind = .draw };
+            if (draw_delay) |d| return .{ .delay_ms = d, .kind = .draw };
 
             return null;
         }
@@ -1351,6 +1378,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Update relevant uniforms
             self.updateFontGridUniforms();
 
+            // Running scroll offsets are in the old cell height.
+            self.scroll_anim.reset();
+
             // Force a full rebuild, because cached rows may still reference
             // an outdated atlas from the old grid and this can cause garbage
             // to be rendered.
@@ -1403,6 +1433,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 preedit: ?renderer.State.Preedit,
                 scrollbar: terminal.Scrollbar,
                 overlay_features: []const Overlay.Feature,
+                scroll_events: ScrollAnim.Pending,
             };
 
             // Update all our data as tightly as possible within the mutex.
@@ -1425,6 +1456,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     log.debug("synchronized output started, skipping render", .{});
                     return;
                 }
+
+                // Scrolls since the last frame, for smooth scrolling. Only
+                // custom shaders consume them, so the terminal skips
+                // recording them otherwise.
+                state.terminal.scroll_events_enabled = self.has_custom_shaders;
+                const scroll_events: ScrollAnim.Pending = .drain(state.terminal);
 
                 // If scroll-to-bottom on output is enabled, check if the final line
                 // changed by comparing the bottom-right pin. If the node pointer or
@@ -1558,6 +1595,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .preedit = preedit,
                     .scrollbar = scrollbar,
                     .overlay_features = overlay_features,
+                    .scroll_events = scroll_events,
                 };
             };
 
@@ -1703,6 +1741,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
                 // Update custom shader uniforms that depend on terminal state.
                 self.updateCustomShaderUniformsFromState();
+
+                // Start or extend smooth scrolling for this frame's scrolls.
+                self.scroll_anim.apply(
+                    &critical.scroll_events,
+                    @floatFromInt(self.size.cell.height),
+                );
             }
 
             // Start the display link now that the rebuilt frame is ready.
@@ -1877,7 +1921,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Setup our frame data
             try frame.uniforms.sync(&.{self.uniforms});
             try frame.cells_bg.sync(self.cells.bg_cells);
-            const fg_count = try frame.cells.syncFromArrayLists(self.cells.fg_rows);
+            const fg_count = try frame.cells.syncFromArrayLists(
+                // The first and last lists hold the cursor glyph.
+                if (self.customShadersDrawCursor() and self.cells.fg_rows.len >= 2)
+                    self.cells.fg_rows[1 .. self.cells.fg_rows.len - 1]
+                else
+                    self.cells.fg_rows,
+            );
 
             // If our background image buffer has changed, sync it.
             if (frame.bg_image_buffer_modified != self.bg_image_buffer_modified) {
@@ -2193,6 +2243,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // Set our new minimum contrast
             self.uniforms.min_contrast = config.min_contrast;
 
+            self.scroll_anim.stiffness = config.scroll_animation_stiffness;
+            self.scroll_anim.damping = config.scroll_animation_damping;
+
             // Set our new color space and blending
             self.uniforms.bools.use_display_p3 = config.colorspace == .@"display-p3";
             self.uniforms.bools.use_linear_blending = config.blending.isLinear();
@@ -2255,6 +2308,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             self.size = size;
             self.updateScreenSizeUniforms();
+
+            // Scroll regions were measured against the old grid.
+            self.scroll_anim.reset();
 
             // Some graphics APIs need to manually update their viewport,
             // like OpenGL. Do so here.
@@ -2429,6 +2485,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             uniforms.current_cursor_style = @as(i32, @backingInt(cursor_style));
         }
 
+        /// True if the cursor is left out of the frame custom shaders
+        /// receive, for them to draw it.
+        fn customShadersDrawCursor(self: *const Self) bool {
+            return self.has_custom_shaders and self.config.custom_shader_hide_cursor;
+        }
+
         /// Update per-frame custom shader uniforms.
         ///
         /// This should be called exactly once per frame, inside `drawFrame`.
@@ -2469,6 +2531,44 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 1,
                 0,
             };
+
+            // Advance smooth scrolling and hand the regions to the shaders.
+            _ = self.scroll_anim.step(uniforms.time_delta);
+            uniforms.scroll_region_count = @intCast(self.scroll_anim.len);
+            for (self.scroll_anim.active(), 0..) |region, i| {
+                const c = region.cells;
+                const x: f32 = @floatFromInt(@as(u32, c.left) * cell.width + padding.left);
+                const w: f32 = @floatFromInt(@as(u32, c.right - c.left + 1) * cell.width);
+                const h: f32 = @floatFromInt(@as(u32, c.bottom - c.top + 1) * cell.height);
+                const top: f32 = @floatFromInt(@as(u32, c.top) * cell.height + padding.top);
+
+                // The rect's xy is its minimum corner in fragCoord space.
+                const y = if (GraphicsAPI.custom_shader_y_is_down)
+                    top
+                else
+                    @as(f32, @floatFromInt(screen.height)) - top - h;
+
+                uniforms.scroll_region[i] = .{ x, y, w, h };
+
+                // The shader samples the frame at fragCoord plus this,
+                // i.e. where the content it shows really is. Content drawn
+                // lower on screen comes from higher up. Rounded to whole
+                // pixels so text doesn't blur between two rows of the
+                // linearly sampled frame.
+                const offset = @round(region.offset);
+                uniforms.scroll_offset[i] = .{
+                    if (GraphicsAPI.custom_shader_y_is_down) -offset else offset,
+                    0,
+                    0,
+                    0,
+                };
+            }
+
+            // Shaders that draw the cursor need to know when Ghostty would
+            // draw none: blink off, preedit, or off the viewport.
+            if (self.customShadersDrawCursor()) {
+                uniforms.cursor_visible = @intFromBool(self.cells.getCursorGlyph() != null);
+            }
 
             if (self.cells.getCursorGlyph()) |cursor| {
                 const cursor_width: f32 = @floatFromInt(cursor.glyph_size[0]);
@@ -2891,6 +2991,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     };
                 }
             }
+
+            // Custom shaders that draw the cursor also draw the text under
+            // a block cursor, so the text pass leaves its color alone.
+            if (self.customShadersDrawCursor()) self.uniforms.cursor_pos = .{
+                std.math.maxInt(u16),
+                std.math.maxInt(u16),
+            };
 
             // Setup our preedit text.
             if (preedit) |preedit_v| preedit: {

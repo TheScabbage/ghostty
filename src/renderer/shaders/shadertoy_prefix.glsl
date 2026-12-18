@@ -1,5 +1,7 @@
 #version 430 core
 
+#define MAX_SCROLL_REGIONS 8
+
 layout(binding = 1, std140) uniform Globals {
     uniform vec3  iResolution;
     uniform float iTime;
@@ -28,6 +30,9 @@ layout(binding = 1, std140) uniform Globals {
     uniform vec3  iCursorText;
     uniform vec3  iSelectionForegroundColor;
     uniform vec3  iSelectionBackgroundColor;
+    uniform vec4  iScrollRegion[MAX_SCROLL_REGIONS];
+    uniform vec4  iScrollOffset[MAX_SCROLL_REGIONS];
+    uniform int   iScrollRegionCount;
 };
 
 #define CURSORSTYLE_BLOCK        0

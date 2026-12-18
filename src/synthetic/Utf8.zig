@@ -17,6 +17,27 @@ pub const Utf8Len = enum(u3) {
     four = 4,
 };
 
+const InvalidSequence = struct {
+    len: u3,
+    bytes: [4]u8,
+
+    fn slice(self: *const InvalidSequence) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+const invalid_sequences = [_]InvalidSequence{
+    .{ .len = 1, .bytes = .{ 0x80, 0x00, 0x00, 0x00 } },
+    .{ .len = 1, .bytes = .{ 0xC0, 0x00, 0x00, 0x00 } },
+    .{ .len = 1, .bytes = .{ 0xFF, 0x00, 0x00, 0x00 } },
+    .{ .len = 2, .bytes = .{ 0xC2, 0x20, 0x00, 0x00 } },
+    .{ .len = 2, .bytes = .{ 0xC0, 0xAF, 0x00, 0x00 } },
+    .{ .len = 2, .bytes = .{ 0x80, 0x80, 0x00, 0x00 } },
+    .{ .len = 3, .bytes = .{ 0xED, 0xA0, 0x80, 0x00 } },
+    .{ .len = 3, .bytes = .{ 0xE2, 0x28, 0x7A, 0x00 } },
+    .{ .len = 4, .bytes = .{ 0xF0, 0x90, 0x28, 0x7A } },
+};
+
 /// Random number generator.
 rand: std.Random,
 
@@ -37,36 +58,97 @@ max_len: usize = std.math.maxInt(usize),
 /// skew the distribution of lengths.
 p_length: std.enums.EnumArray(Utf8Len, f64) = .initFill(1.0),
 
+/// If true, ASCII codepoints are limited to printable ASCII.
+ascii_printable_only: bool = false,
+
+/// Probability that the next generated sequence is malformed UTF-8.
+/// This is checked for each emitted sequence while filling a buffer.
+invalid_rate: f64 = 0,
+
+/// Relative weight, alongside `p_length`, of emitting a wide (width 2)
+/// codepoint from the CJK Unified Ideographs block (U+4E00 to U+9FFF,
+/// always 3 bytes). Zero (the default) never emits one and leaves the
+/// output for a given seed unchanged.
+p_wide: f64 = 0,
+
+/// Probability that a space follows each emitted valid sequence, if it
+/// fits. Zero (the default) leaves the output for a given seed unchanged.
+space_rate: f64 = 0,
+
 pub fn generator(self: *Utf8) Generator {
     return .init(self, next);
 }
 
-pub fn next(self: *Utf8, buf: []u8) Generator.Error![]const u8 {
+pub fn next(self: *Utf8, writer: *std.Io.Writer, max_len: usize) Generator.Error!void {
     const len = @min(
         self.rand.intRangeAtMostBiased(usize, self.min_len, self.max_len),
-        buf.len,
+        max_len,
     );
 
-    const result = buf[0..len];
     var rem: usize = len;
     while (rem > 0) {
-        // Pick a utf8 byte count to generate.
-        const utf8_len: Utf8Len = len: {
-            const Indexer = @TypeOf(self.p_length).Indexer;
-            const idx = self.rand.weightedIndex(f64, &self.p_length.values);
-            var utf8_len = Indexer.keyForIndex(idx);
-            assert(rem > 0);
-            while (@intFromEnum(utf8_len) > rem) {
-                // If the chosen length can't fit into the remaining buffer,
-                // choose a smaller length.
-                utf8_len = @enumFromInt(@intFromEnum(utf8_len) - 1);
-            }
-            break :len utf8_len;
-        };
+        if (try self.writeInvalid(writer, rem)) |written| {
+            rem -= written;
+            continue;
+        }
+
+        const written = try self.writeValid(writer, rem);
+        rem -= written;
+
+        if (rem > 0 and
+            self.space_rate > 0 and
+            self.rand.float(f64) < self.space_rate)
+        {
+            try writer.writeByte(' ');
+            rem -= 1;
+        }
+    }
+}
+
+fn writeInvalid(
+    self: *Utf8,
+    writer: *std.Io.Writer,
+    rem: usize,
+) Generator.Error!?usize {
+    if (self.invalid_rate <= 0 or self.rand.float(f64) >= self.invalid_rate) {
+        return null;
+    }
+
+    const seq = self.invalidSequence(rem) orelse return null;
+    try writer.writeAll(seq.slice());
+    return seq.len;
+}
+
+fn writeValid(
+    self: *Utf8,
+    writer: *std.Io.Writer,
+    rem: usize,
+) Generator.Error!usize {
+    while (true) {
+        if (self.p_wide > 0 and rem >= 3 and self.chooseWide()) {
+            const cp = self.rand.intRangeAtMostBiased(u21, 0x4E00, 0x9FFF);
+            var buf: [4]u8 = undefined;
+            const l = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+            assert(l == 3);
+            try writer.writeAll(buf[0..l]);
+            return l;
+        }
+
+        // Only wide codepoints are weighted and they don't fit: pad
+        // with a space rather than pick from all-zero length weights.
+        if (self.lengthWeight() <= 0) {
+            try writer.writeByte(' ');
+            return 1;
+        }
+
+        const utf8_len = self.utf8Len(rem);
 
         // Generate a UTF-8 sequence that encodes to this length.
         const cp: u21 = switch (utf8_len) {
-            .one => self.rand.intRangeAtMostBiased(u21, 0x00, 0x7F),
+            .one => if (self.ascii_printable_only)
+                self.rand.intRangeAtMostBiased(u21, 0x20, 0x7E)
+            else
+                self.rand.intRangeAtMostBiased(u21, 0x00, 0x7F),
             .two => self.rand.intRangeAtMostBiased(u21, 0x80, 0x7FF),
             .three => self.rand.intRangeAtMostBiased(u21, 0x800, 0xFFFF),
             .four => self.rand.intRangeAtMostBiased(u21, 0x10000, 0x10FFFF),
@@ -74,10 +156,12 @@ pub fn next(self: *Utf8, buf: []u8) Generator.Error![]const u8 {
 
         assert(std.unicode.utf8CodepointSequenceLength(
             cp,
-        ) catch unreachable == @intFromEnum(utf8_len));
-        rem -= std.unicode.utf8Encode(
+        ) catch unreachable == @backingInt(utf8_len));
+
+        var buf: [4]u8 = undefined;
+        const l = std.unicode.utf8Encode(
             cp,
-            result[result.len - rem ..],
+            &buf,
         ) catch |err| switch (err) {
             // Impossible because our generation above is hardcoded to
             // produce a valid range. If not, a bug.
@@ -86,18 +170,145 @@ pub fn next(self: *Utf8, buf: []u8) Generator.Error![]const u8 {
             // Possible, in which case we redo the loop and encode nothing.
             error.Utf8CannotEncodeSurrogateHalf => continue,
         };
+
+        try writer.writeAll(buf[0..l]);
+        return l;
+    }
+}
+
+/// Whether the next valid sequence is a wide codepoint, chosen with
+/// weight `p_wide` against the total weight of `p_length`.
+fn chooseWide(self: *Utf8) bool {
+    const total = self.p_wide + self.lengthWeight();
+    return self.rand.float(f64) * total < self.p_wide;
+}
+
+fn lengthWeight(self: *const Utf8) f64 {
+    var total: f64 = 0;
+    for (self.p_length.values) |w| total += w;
+    return total;
+}
+
+fn utf8Len(self: *Utf8, rem: usize) Utf8Len {
+    const Indexer = @TypeOf(self.p_length).Indexer;
+    const idx = self.rand.weightedIndex(f64, &self.p_length.values);
+    var utf8_len = Indexer.keyForIndex(idx);
+    assert(rem > 0);
+    while (@backingInt(utf8_len) > rem) {
+        // If the chosen length can't fit into the remaining buffer,
+        // choose a smaller length.
+        utf8_len = @fromBackingInt(@backingInt(utf8_len) - 1);
+    }
+    return utf8_len;
+}
+
+fn invalidSequence(self: *Utf8, rem: usize) ?InvalidSequence {
+    const candidates = &invalid_sequences;
+
+    var valid_idx: [candidates.len]usize = undefined;
+    var valid_len: usize = 0;
+    for (candidates, 0..) |candidate, i| {
+        if (candidate.len > rem) continue;
+        valid_idx[valid_len] = i;
+        valid_len += 1;
     }
 
-    return result;
+    if (valid_len == 0) return null;
+    return candidates[valid_idx[self.rand.uintLessThan(usize, valid_len)]];
 }
 
 test "utf8" {
     const testing = std.testing;
     var prng = std.Random.DefaultPrng.init(0);
     var buf: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
     var v: Utf8 = .{ .rand = prng.random() };
+    v.min_len = buf.len;
+    v.max_len = buf.len;
     const gen = v.generator();
-    const result = try gen.next(&buf);
-    try testing.expect(result.len > 0);
+    try gen.next(&writer, buf.len);
+    const result = writer.buffered();
+    try testing.expectEqual(256, result.len);
     try testing.expect(std.unicode.utf8ValidateSlice(result));
+}
+
+test "utf8 printable ascii only" {
+    const testing = std.testing;
+    var prng = std.Random.DefaultPrng.init(0);
+    var buf: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    var v: Utf8 = .{
+        .rand = prng.random(),
+        .ascii_printable_only = true,
+    };
+    v.min_len = buf.len;
+    v.max_len = buf.len;
+    v.p_length.set(.one, 1.0);
+    v.p_length.set(.two, 0.0);
+    v.p_length.set(.three, 0.0);
+    v.p_length.set(.four, 0.0);
+
+    const gen = v.generator();
+    try gen.next(&writer, buf.len);
+    const result = writer.buffered();
+    try testing.expectEqual(256, result.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(result));
+    for (result) |c| try testing.expect(std.ascii.isPrint(c));
+}
+
+test "utf8 wide codepoints and spaces" {
+    const testing = std.testing;
+    var prng = std.Random.DefaultPrng.init(0);
+    var buf: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    var v: Utf8 = .{
+        .rand = prng.random(),
+        .p_wide = 1.0,
+        .space_rate = 0.5,
+    };
+    v.min_len = buf.len;
+    v.max_len = buf.len;
+    v.p_length = .initFill(0.0);
+
+    const gen = v.generator();
+    try gen.next(&writer, buf.len);
+    const result = writer.buffered();
+    try testing.expectEqual(buf.len, result.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(result));
+
+    // Every codepoint is a CJK ideograph or a space (spaces also pad
+    // the end when fewer than 3 bytes remain).
+    var wide: usize = 0;
+    var spaces: usize = 0;
+    var it = std.unicode.Utf8View.initUnchecked(result).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp == ' ') {
+            spaces += 1;
+        } else {
+            try testing.expect(cp >= 0x4E00 and cp <= 0x9FFF);
+            wide += 1;
+        }
+    }
+    try testing.expect(wide > 200);
+    try testing.expect(spaces > 50);
+    try testing.expect(spaces < wide);
+}
+
+test "utf8 malformed output" {
+    const testing = std.testing;
+    var prng = std.Random.DefaultPrng.init(0);
+    var buf: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    var v: Utf8 = .{
+        .rand = prng.random(),
+        .invalid_rate = 1.0,
+    };
+    v.min_len = buf.len;
+    v.max_len = buf.len;
+
+    const gen = v.generator();
+    try gen.next(&writer, buf.len);
+    const result = writer.buffered();
+    try testing.expectEqual(256, result.len);
+    try testing.expect(!std.unicode.utf8ValidateSlice(result));
 }

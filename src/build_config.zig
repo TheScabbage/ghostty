@@ -9,7 +9,6 @@ const assert = std.debug.assert;
 const apprt = @import("apprt.zig");
 const font = @import("font/main.zig");
 const rendererpkg = @import("renderer.zig");
-const WasmTarget = @import("os/wasm/target.zig").Target;
 const BuildConfig = @import("build/Config.zig");
 
 pub const ReleaseChannel = BuildConfig.ReleaseChannel;
@@ -64,10 +63,10 @@ pub const bundle_id = "com.mitchellh.ghostty";
 /// be used for real work. We'd love to have an option to run a build with
 /// safety checks that could be used for real work. This lets us do that.
 pub const slow_runtime_safety = std.debug.runtime_safety and switch (builtin.mode) {
-    .Debug => true,
-    .ReleaseSafe,
-    .ReleaseSmall,
-    .ReleaseFast,
+    .debug => true,
+    .safe,
+    .small,
+    .fast,
     => false,
 };
 
@@ -101,6 +100,6 @@ pub const Artifact = enum {
 
 /// True if runtime safety checks are enabled.
 pub const is_debug = switch (builtin.mode) {
-    .Debug, .ReleaseSafe => true,
-    .ReleaseFast, .ReleaseSmall => false,
+    .debug, .safe => true,
+    .fast, .small => false,
 };

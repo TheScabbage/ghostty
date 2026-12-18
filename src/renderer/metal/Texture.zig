@@ -3,8 +3,7 @@ const Self = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
-const builtin = @import("builtin");
+const assert = @import("../../quirks.zig").inlineAssert;
 const objc = @import("objc");
 
 const mtl = @import("api.zig");
@@ -54,7 +53,7 @@ pub fn init(
     defer desc.release();
 
     // Set our properties
-    desc.setProperty("pixelFormat", @intFromEnum(opts.pixel_format));
+    desc.setProperty("pixelFormat", @backingInt(opts.pixel_format));
     desc.setProperty("width", @as(c_ulong, width));
     desc.setProperty("height", @as(c_ulong, height));
     desc.setProperty("resourceOptions", opts.resource_options);

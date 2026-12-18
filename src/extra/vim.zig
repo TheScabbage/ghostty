@@ -10,7 +10,7 @@ pub const ftdetect =
     \\"
     \\" THIS FILE IS AUTO-GENERATED
     \\
-    \\au BufRead,BufNewFile */ghostty/config,*/ghostty/themes/* set ft=ghostty
+    \\au BufRead,BufNewFile */ghostty/config,*/*.ghostty/config,*/ghostty/themes/*,*.ghostty setf ghostty
     \\
 ;
 pub const ftplugin =
@@ -31,7 +31,10 @@ pub const ftplugin =
     \\" Use syntax keywords for completion
     \\setlocal omnifunc=syntaxcomplete#Complete
     \\
-    \\let b:undo_ftplugin = 'setl cms< isk< ofu<'
+    \\" Ask ghostty to explain config keywords
+    \\setlocal keywordprg=ghostty\ +explain-config
+    \\
+    \\let b:undo_ftplugin = 'setl cms< isk< ofu< kp<'
     \\
     \\if !exists('current_compiler')
     \\  compiler ghostty
@@ -59,19 +62,20 @@ pub const compiler =
 /// Generates the syntax file at comptime.
 fn comptimeGenSyntax() []const u8 {
     comptime {
-        var counting_writer = std.io.countingWriter(std.io.null_writer);
-        try writeSyntax(&counting_writer.writer());
+        @setEvalBranchQuota(50000);
+        var counter: std.Io.Writer.Discarding = .init(&.{});
+        try writeSyntax(&counter.writer);
 
-        var buf: [counting_writer.bytes_written]u8 = undefined;
-        var stream = std.io.fixedBufferStream(&buf);
-        try writeSyntax(stream.writer());
+        var buf: [counter.count]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        try writeSyntax(&writer);
         const final = buf;
-        return final[0..stream.getWritten().len];
+        return final[0..writer.end];
     }
 }
 
 /// Writes the syntax file to the given writer.
-fn writeSyntax(writer: anytype) !void {
+fn writeSyntax(writer: *std.Io.Writer) !void {
     try writer.writeAll(
         \\" Vim syntax file
         \\" Language: Ghostty config file
@@ -92,10 +96,10 @@ fn writeSyntax(writer: anytype) !void {
         \\syn keyword ghosttyConfigKeyword
     );
 
-    const config_fields = @typeInfo(Config).@"struct".fields;
+    const config_fields = @typeInfo(Config).@"struct".field_names;
     inline for (config_fields) |field| {
-        if (field.name[0] == '_') continue;
-        try writer.print("\n\t\\ {s}", .{field.name});
+        if (field[0] == '_') continue;
+        try writer.print("\n\t\\ {s}", .{field});
     }
 
     try writer.writeAll(

@@ -2,15 +2,13 @@
 //! handler from input to terminal state update. This is useful to
 //! test general throughput of VT parsing and handling.
 //!
-//! Note that the handler used for this benchmark isn't the full
-//! terminal handler, since that requires a significant amount of
-//! state. This is a simplified version that only handles specific
-//! terminal operations like printing characters. We should expand
-//! this to include more operations to improve the accuracy of the
-//! benchmark.
+//! This uses the full readonly terminal stream handler
+//! (terminal.TerminalStream) so every escape sequence updates real
+//! terminal state (styles, cursor movement, erases, modes, etc.).
+//! This closely mirrors the work done by the real IO thread.
 //!
-//! It is a fairly broad benchmark that can be used to determine
-//! if we need to optimize something more specific (e.g. the parser).
+//! For more isolated measurements see the terminal-parser and
+//! osc-parser benchmarks.
 const TerminalStream = @This();
 
 const std = @import("std");
@@ -20,17 +18,17 @@ const terminalpkg = @import("../terminal/main.zig");
 const Benchmark = @import("Benchmark.zig");
 const options = @import("options.zig");
 const Terminal = terminalpkg.Terminal;
-const Stream = terminalpkg.Stream(*Handler);
+const Stream = terminalpkg.TerminalStream;
+const global = @import("../global.zig");
 
 const log = std.log.scoped(.@"terminal-stream-bench");
 
 opts: Options,
 terminal: Terminal,
-handler: Handler,
 stream: Stream,
 
 /// The file, opened in the setup function.
-data_f: ?std.fs.File = null,
+data_f: ?std.Io.File = null,
 
 pub const Options = struct {
     /// The size of the terminal. This affects benchmarking when
@@ -39,13 +37,45 @@ pub const Options = struct {
     @"terminal-rows": u16 = 80,
     @"terminal-cols": u16 = 120,
 
-    /// The data to read as a filepath. If this is "-" then
+    /// How the terminal computes the width of multi-codepoint graphemes.
+    /// `unicode` enables mode 2027 (grapheme clustering) as the default
+    /// mode, matching the app's `grapheme-width-method = unicode` default.
+    /// `legacy` leaves it off, which is the library default.
+    @"grapheme-width": GraphemeWidth = .legacy,
+
+    /// The maximum scrollback size in bytes. Zero disables scrollback.
+    ///
+    /// The default of 10,000 bytes matches `Terminal.Options`, not the
+    /// app's 50 MB. This can change results by 2x. Without scrollback,
+    /// pages stay in use for the whole run, so costs that grow over a
+    /// page's life show up much more. Say which value you used when
+    /// sharing results.
+    ///
+    ///   ghostty-bench +terminal-stream --data=input.vt --scrollback-max-bytes=0
+    @"scrollback-max-bytes": usize = 10_000,
+
+    /// Enable opt-in continuation tracking on the stream.
+    @"continuation-enabled": bool = false,
+
+    /// Maximum continuation suffix retained when tracking is enabled.
+    @"continuation-max-bytes": usize = 1024 * 1024,
+
+    /// The most bytes to keep from each OSC sequence whose number the
+    /// parser does not implement. Zero, the default, discards them. Any
+    /// other value also installs an `unknown_sequence` callback that does
+    /// nothing, so the benchmark measures the whole path from input to
+    /// callback.
+    @"osc-unknown-max-bytes": usize = 0,
+
+    /// Pre-generated data from ghostty-gen. If this is "-" then
     /// we will read stdin. If this is unset, then we will
     /// do nothing (benchmark is a noop). It'd be more unixy to
     /// use stdin by default but I find that a hanging CLI command
     /// with no interaction is a bit annoying.
     data: ?[]const u8 = null,
 };
+
+pub const GraphemeWidth = enum { legacy, unicode };
 
 /// Create a new terminal stream handler for the given arguments.
 pub fn create(
@@ -57,18 +87,49 @@ pub fn create(
 
     ptr.* = .{
         .opts = opts,
-        .terminal = try .init(alloc, .{
+        .terminal = try .init(global.io(), alloc, .{
             .rows = opts.@"terminal-rows",
             .cols = opts.@"terminal-cols",
+            // A default mode so that the fullReset in setup keeps it,
+            // like the app's Termio does.
+            .default_modes = .{
+                .grapheme_cluster = opts.@"grapheme-width" == .unicode,
+            },
+            .max_scrollback_bytes = opts.@"scrollback-max-bytes",
         }),
-        .handler = .{ .t = &ptr.terminal },
-        .stream = .init(&ptr.handler),
+        .stream = undefined,
     };
+    errdefer ptr.terminal.deinit(alloc);
+    var handler: Stream.Handler = .init(&ptr.terminal);
+    if (opts.@"osc-unknown-max-bytes" > 0) {
+        handler.unknown_sequence = &unknownSequence;
+    }
+    ptr.stream = .init(.{
+        .allocator = alloc,
+        .handler = handler,
+        .continuation_max_bytes = if (opts.@"continuation-enabled")
+            opts.@"continuation-max-bytes"
+        else
+            null,
+        .osc_unknown_max_bytes = opts.@"osc-unknown-max-bytes",
+    });
 
     return ptr;
 }
 
+/// Stands in for an application that receives every unknown sequence
+/// and does nothing with it.
+fn unknownSequence(
+    _: *Stream.Handler,
+    value: terminalpkg.UnknownSequence,
+) void {
+    switch (value) {
+        inline else => |v| std.mem.doNotOptimizeAway(v.content.len),
+    }
+}
+
 pub fn destroy(self: *TerminalStream, alloc: Allocator) void {
+    self.stream.deinit();
     self.terminal.deinit(alloc);
     alloc.destroy(self);
 }
@@ -87,8 +148,8 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
     // Always reset our terminal state
     self.terminal.fullReset();
 
-    // Open our data file to prepare for reading. We can do more
-    // validation here eventually.
+    // Open our data file to prepare for reading. We can do more validation
+    // here eventually.
     assert(self.data_f == null);
     self.data_f = options.dataFile(self.opts.data) catch |err| {
         log.warn("error opening data file err={}", .{err});
@@ -99,12 +160,20 @@ fn setup(ptr: *anyopaque) Benchmark.Error!void {
 fn teardown(ptr: *anyopaque) void {
     const self: *TerminalStream = @ptrCast(@alignCast(ptr));
     if (self.data_f) |f| {
-        f.close();
+        f.close(global.io());
         self.data_f = null;
     }
 }
 
-fn step(ptr: *anyopaque) Benchmark.Error!void {
+// The whole stream parser is inlined into this function, and on Apple
+// Silicon its speed depends on where the function starts: CSI-heavy
+// input runs 3-5% faster at some start addresses than others. Without a
+// fixed alignment, any unrelated change that adds or removes code before
+// this function moves it, and that shows up as a speedup or slowdown in
+// comparisons between branches. Pinning the start makes those
+// comparisons measure the code under test instead of where the linker
+// placed this loop.
+fn step(ptr: *anyopaque) align(64) Benchmark.Error!void {
     const self: *TerminalStream = @ptrCast(@alignCast(ptr));
 
     // Get our buffered reader so we're not predominantly
@@ -113,33 +182,26 @@ fn step(ptr: *anyopaque) Benchmark.Error!void {
     // the benchmark results and... I know writing this that we
     // aren't currently IO bound.
     const f = self.data_f orelse return;
-    var r = std.io.bufferedReader(f.reader());
 
-    var buf: [4096]u8 = undefined;
+    // Unbuffered: readSliceShort below reads directly into `buf`,
+    // avoiding a per-chunk memcpy through an intermediate reader
+    // buffer that would pollute the measurement.
+    var f_reader = f.reader(global.io(), &.{});
+    const r = &f_reader.interface;
+
+    // This buffer size matches the read buffer size used by the
+    // real IO thread (see termio Exec.zig buffer_capacity) so that
+    // the benchmark exercises the stream with realistic chunk sizes.
+    var buf: [64 * 1024]u8 = undefined;
     while (true) {
-        const n = r.read(&buf) catch |err| {
-            log.warn("error reading data file err={}", .{err});
+        const n = r.readSliceShort(&buf) catch {
+            log.warn("error reading data file err={?}", .{f_reader.err});
             return error.BenchmarkFailed;
         };
         if (n == 0) break; // EOF reached
-        const chunk = buf[0..n];
-        self.stream.nextSlice(chunk) catch |err| {
-            log.warn("error processing data file chunk err={}", .{err});
-            return error.BenchmarkFailed;
-        };
+        self.stream.nextSlice(buf[0..n]);
     }
 }
-
-/// Implements the handler interface for the terminal.Stream.
-/// We should expand this to include more operations to make
-/// our benchmark more realistic.
-const Handler = struct {
-    t: *Terminal,
-
-    pub fn print(self: *Handler, cp: u21) !void {
-        try self.t.print(cp);
-    }
-};
 
 test TerminalStream {
     const testing = std.testing;
@@ -150,4 +212,21 @@ test TerminalStream {
 
     const bench = impl.benchmark();
     _ = try bench.run(.once);
+
+    const tracked: *TerminalStream = try .create(alloc, .{
+        .@"continuation-enabled" = true,
+    });
+    defer tracked.destroy(alloc);
+
+    const tracked_bench = tracked.benchmark();
+    _ = try tracked_bench.run(.once);
+
+    const unicode: *TerminalStream = try .create(alloc, .{
+        .@"grapheme-width" = .unicode,
+    });
+    defer unicode.destroy(alloc);
+
+    const unicode_bench = unicode.benchmark();
+    _ = try unicode_bench.run(.once);
+    try testing.expect(unicode.terminal.modes.get(.grapheme_cluster));
 }

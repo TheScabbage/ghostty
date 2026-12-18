@@ -1,5 +1,5 @@
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = @import("../quirks.zig").inlineAssert;
 const build_config = @import("../build_config.zig");
 const ArenaAllocator = std.heap.ArenaAllocator;
 const Allocator = std.mem.Allocator;
@@ -85,15 +85,15 @@ pub fn SplitTree(comptime V: type) type {
                 pub const Backing = u16;
 
                 pub inline fn idx(self: Handle) usize {
-                    return @intFromEnum(self);
+                    return @backingInt(self);
                 }
 
                 /// Offset the handle by a given amount.
                 pub fn offset(self: Handle, v: usize) Handle {
-                    const self_usize: usize = @intCast(@intFromEnum(self));
+                    const self_usize: usize = @intCast(@backingInt(self));
                     const final = self_usize + v;
                     assert(final < std.math.maxInt(Backing));
-                    return @enumFromInt(final);
+                    return @fromBackingInt(@intCast(final));
                 }
             };
         };
@@ -170,6 +170,31 @@ pub fn SplitTree(comptime V: type) type {
             return self.nodes.len == 0;
         }
 
+        /// Returns true if this tree has more than one split (i.e., the root
+        /// is a split node). This is useful for determining if actions like
+        /// resize_split or toggle_split_zoom are performable.
+        pub fn isSplit(self: *const Self) bool {
+            // An empty tree is not split.
+            if (self.isEmpty()) return false;
+            // The root node is at index 0. If it's a split, we have multiple splits.
+            return switch (self.nodes[0]) {
+                .split => true,
+                .leaf => false,
+            };
+        }
+
+        /// Find the handle within this tree that corresponds
+        /// to the given view. Uses pointer equality.
+        pub fn locate(self: *const Self, view: *const View) ?Node.Handle {
+            var it = self.iterator();
+            while (it.next()) |entry| {
+                if (entry.view == view) {
+                    return entry.handle;
+                }
+            }
+            return null;
+        }
+
         /// An iterator over all the views in the tree.
         pub fn iterator(
             self: *const Self,
@@ -188,11 +213,11 @@ pub fn SplitTree(comptime V: type) type {
 
             pub fn next(self: *Iterator) ?ViewEntry {
                 // If we have no nodes, return null.
-                if (@intFromEnum(self.i) >= self.nodes.len) return null;
+                if (@backingInt(self.i) >= self.nodes.len) return null;
 
                 // Get the current node and increment the index.
                 const handle = self.i;
-                self.i = @enumFromInt(handle.idx() + 1);
+                self.i = @fromBackingInt(@intCast(handle.idx() + 1));
                 const node = self.nodes[handle.idx()];
 
                 return switch (node) {
@@ -206,8 +231,8 @@ pub fn SplitTree(comptime V: type) type {
         /// is valid.
         pub fn zoom(self: *Self, handle: ?Node.Handle) void {
             if (handle) |v| {
-                assert(@intFromEnum(v) >= 0);
-                assert(@intFromEnum(v) < self.nodes.len);
+                assert(@backingInt(v) >= 0);
+                assert(@backingInt(v) < self.nodes.len);
             }
             self.zoomed = handle;
         }
@@ -236,6 +261,9 @@ pub fn SplitTree(comptime V: type) type {
         /// Goto a view from a certain point in the split tree. Returns null
         /// if the direction results in no visitable view.
         ///
+        /// `from` must be a valid handle in this tree, so the tree must
+        /// not be empty.
+        ///
         /// Allocator is only used for temporary state for spatial navigation.
         pub fn goto(
             self: *const Self,
@@ -243,6 +271,8 @@ pub fn SplitTree(comptime V: type) type {
             from: Node.Handle,
             to: Goto,
         ) Allocator.Error!?Node.Handle {
+            assert(from.idx() < self.nodes.len);
+
             return switch (to) {
                 .previous => self.previous(from),
                 .next => self.next(from),
@@ -252,7 +282,7 @@ pub fn SplitTree(comptime V: type) type {
                     // Get our spatial representation.
                     var sp = try self.spatial(alloc);
                     defer sp.deinit(alloc);
-                    break :spatial self.nearest(sp, from, d);
+                    break :spatial self.nearestWrapped(sp, from, d);
                 },
             };
         }
@@ -372,14 +402,15 @@ pub fn SplitTree(comptime V: type) type {
         }
 
         /// Returns the nearest leaf node (view) in the given direction.
+        /// This does not handle wrapping and will return null if there
+        /// is no node in that direction.
         fn nearest(
             self: *const Self,
             sp: Spatial,
             from: Node.Handle,
             direction: Spatial.Direction,
+            target: Spatial.Slot,
         ) ?Node.Handle {
-            const target = sp.slots[from.idx()];
-
             var result: ?struct {
                 handle: Node.Handle,
                 distance: f16,
@@ -412,12 +443,51 @@ pub fn SplitTree(comptime V: type) type {
                     if (distance >= n.distance) continue;
                 }
                 result = .{
-                    .handle = @enumFromInt(handle),
+                    .handle = @fromBackingInt(@intCast(handle)),
                     .distance = distance,
                 };
             }
 
             return if (result) |n| n.handle else null;
+        }
+
+        /// Same as nearest but supports wrapping.
+        fn nearestWrapped(
+            self: *const Self,
+            sp: Spatial,
+            from: Node.Handle,
+            direction: Spatial.Direction,
+        ) ?Node.Handle {
+            // If we can find a nearest value without wrapping, then
+            // use that.
+            var target = sp.slots[from.idx()];
+            if (self.nearest(
+                sp,
+                from,
+                direction,
+                target,
+            )) |v| return v;
+
+            // The spatial grid is normalized to 1x1, so wrapping is modeled
+            // by shifting the target slot by one full grid in the opposite
+            // direction and reusing the same nearest distance logic.
+            // We don't actually modify the grid or spatial representation,
+            // this just fakes it.
+            assert(target.x >= 0 and target.y >= 0);
+            assert(target.maxX() <= 1 and target.maxY() <= 1);
+            switch (direction) {
+                .left => target.x += 1,
+                .right => target.x -= 1,
+                .up => target.y += 1,
+                .down => target.y -= 1,
+            }
+
+            return self.nearest(
+                sp,
+                from,
+                direction,
+                target,
+            );
         }
 
         /// Resize the given node in place. The node MUST be a split (asserted).
@@ -500,8 +570,8 @@ pub fn SplitTree(comptime V: type) type {
             nodes[at.idx()] = .{ .split = .{
                 .layout = layout,
                 .ratio = ratio,
-                .left = @enumFromInt(if (left) self.nodes.len else nodes.len - 1),
-                .right = @enumFromInt(if (left) nodes.len - 1 else self.nodes.len),
+                .left = @fromBackingInt(@intCast(if (left) self.nodes.len else nodes.len - 1)),
+                .right = @fromBackingInt(@intCast(if (left) nodes.len - 1 else self.nodes.len)),
             } };
 
             // We need to increase the reference count of all the nodes.
@@ -572,7 +642,7 @@ pub fn SplitTree(comptime V: type) type {
             if (old.zoomed) |v| {
                 if (v == current) {
                     assert(new.zoomed == null);
-                    new.zoomed = @enumFromInt(new_offset);
+                    new.zoomed = @fromBackingInt(@intCast(new_offset));
                 }
             }
 
@@ -627,8 +697,8 @@ pub fn SplitTree(comptime V: type) type {
                     new_nodes[new_offset] = .{ .split = .{
                         .layout = s.layout,
                         .ratio = s.ratio,
-                        .left = @enumFromInt(new_offset + 1),
-                        .right = @enumFromInt(new_offset + 1 + left),
+                        .left = @fromBackingInt(@intCast(new_offset + 1)),
+                        .right = @fromBackingInt(@intCast(new_offset + 1 + left)),
                     } };
 
                     return left + right + 1;
@@ -760,9 +830,9 @@ pub fn SplitTree(comptime V: type) type {
         /// Resize the nearest split matching the layout by the given ratio.
         /// Positive is right and down.
         ///
-        /// The ratio is a value between 0 and 1 representing the percentage
-        /// to move the divider in the given direction. The percentage is
-        /// of the entire grid size, not just the specific split size.
+        /// The ratio is a signed delta representing the percentage to move
+        /// the divider. The percentage is of the entire grid size, not just
+        /// the specific split size.
         /// We use the entire grid size because that's what Ghostty's
         /// `resize_split` keybind does, because it maps to a general human
         /// understanding of moving a split relative to the entire window
@@ -781,7 +851,7 @@ pub fn SplitTree(comptime V: type) type {
             layout: Split.Layout,
             ratio: f16,
         ) Allocator.Error!Self {
-            assert(ratio >= 0 and ratio <= 1);
+            assert(ratio >= -1 and ratio <= 1);
             assert(!std.math.isNan(ratio));
             assert(!std.math.isInf(ratio));
 
@@ -807,25 +877,26 @@ pub fn SplitTree(comptime V: type) type {
             var sp = try result.spatial(gpa);
             defer sp.deinit(gpa);
 
-            // Get the ratio of the split relative to the full grid.
-            const full_ratio = full_ratio: {
-                // Our scale is the amount we need to multiply our individual
-                // ratio by to get the full ratio. Its actually a ratio on its
-                // own but I'm trying to avoid that word: its the ratio of
-                // our spatial width/height to the total.
-                const scale = switch (layout) {
-                    .horizontal => sp.slots[parent_handle.idx()].width / sp.slots[0].width,
-                    .vertical => sp.slots[parent_handle.idx()].height / sp.slots[0].height,
-                };
-
-                const current = result.nodes[parent_handle.idx()].split.ratio;
-                break :full_ratio current * scale;
+            // Our scale is the amount we need to divide our ratio delta by to
+            // get a delta relative to the split, not the entire grid.
+            // Its actually a ratio on its own but I'm trying to avoid that word:
+            // its the ratio of our spatial width/height to the total.
+            const scale = switch (layout) {
+                .horizontal => sp.slots[parent_handle.idx()].width / sp.slots[0].width,
+                .vertical => sp.slots[parent_handle.idx()].height / sp.slots[0].height,
             };
 
-            // Set the final new ratio, clamping it to [0, 1]
+            // If the split has spatial width/height 0, resizing by a percentage
+            // of the total grid size doesn't make sense.
+            if (scale == 0) return result;
+
+            // Adjust the old split ratio by the scaled ratio delta.
+            const new_ratio = result.nodes[parent_handle.idx()].split.ratio + (ratio / scale);
+
+            // Set the new ratio, clamping it to [0, 1]
             result.resizeInPlace(
                 parent_handle,
-                @min(@max(full_ratio + ratio, 0), 1),
+                @min(@max(new_ratio, 0), 1),
             );
             return result;
         }
@@ -1023,45 +1094,33 @@ pub fn SplitTree(comptime V: type) type {
         }
 
         /// Format the tree in a human-readable format. By default this will
-        /// output a diagram followed by a textual representation. This can
-        /// be controlled via the formatting string:
-        ///
-        ///   - `diagram` - Output a diagram of the split tree only.
-        ///   - `text` - Output a textual representation of the split tree only.
-        ///   - Empty - Output both a diagram and a textual representation.
-        ///
+        /// output a diagram followed by a textual representation.
         pub fn format(
             self: *const Self,
-            comptime fmt: []const u8,
-            options: std.fmt.FormatOptions,
-            writer: anytype,
+            writer: *std.Io.Writer,
         ) !void {
-            _ = options;
-
             if (self.nodes.len == 0) {
                 try writer.writeAll("empty");
                 return;
             }
-
-            if (std.mem.eql(u8, fmt, "diagram")) {
-                self.formatDiagram(writer) catch
-                    try writer.writeAll("failed to draw split tree diagram");
-            } else if (std.mem.eql(u8, fmt, "text")) {
-                try self.formatText(writer, .root, 0);
-            } else if (fmt.len == 0) {
-                self.formatDiagram(writer) catch {};
-                try self.formatText(writer, .root, 0);
-            } else {
-                return error.InvalidFormat;
-            }
+            self.formatDiagram(writer) catch {};
+            try self.formatText(writer);
         }
 
-        fn formatText(
-            self: *const Self,
-            writer: anytype,
+        pub fn formatText(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            if (self.nodes.len == 0) {
+                try writer.writeAll("empty");
+                return;
+            }
+            try self.formatTextInner(writer, .root, 0);
+        }
+
+        fn formatTextInner(
+            self: Self,
+            writer: *std.Io.Writer,
             current: Node.Handle,
             depth: usize,
-        ) !void {
+        ) std.Io.Writer.Error!void {
             for (0..depth) |_| try writer.writeAll("  ");
 
             if (self.zoomed) |zoomed| if (zoomed == current) {
@@ -1075,20 +1134,25 @@ pub fn SplitTree(comptime V: type) type {
                     try writer.print("leaf: {d}\n", .{current}),
 
                 .split => |s| {
-                    try writer.print("split (layout: {s}, ratio: {d:.2})\n", .{
-                        @tagName(s.layout),
+                    try writer.print("split (layout: {t}, ratio: {d:.2})\n", .{
+                        s.layout,
                         s.ratio,
                     });
-                    try self.formatText(writer, s.left, depth + 1);
-                    try self.formatText(writer, s.right, depth + 1);
+                    try self.formatTextInner(writer, s.left, depth + 1);
+                    try self.formatTextInner(writer, s.right, depth + 1);
                 },
             }
         }
 
-        fn formatDiagram(
-            self: *const Self,
-            writer: anytype,
-        ) !void {
+        pub fn formatDiagram(
+            self: Self,
+            writer: *std.Io.Writer,
+        ) std.Io.Writer.Error!void {
+            if (self.nodes.len == 0) {
+                try writer.writeAll("empty");
+                return;
+            }
+
             // Use our arena's GPA to allocate some intermediate memory.
             // Requiring allocation for formatting is nasty but this is really
             // only used for debugging and testing and shouldn't hit OOM
@@ -1099,7 +1163,7 @@ pub fn SplitTree(comptime V: type) type {
 
             // Get our spatial representation.
             const sp = spatial: {
-                const sp = try self.spatial(alloc);
+                const sp = self.spatial(alloc) catch return error.WriteFailed;
 
                 // Scale our spatial representation to have minimum width/height 1.
                 var min_w: f16 = 1;
@@ -1111,7 +1175,7 @@ pub fn SplitTree(comptime V: type) type {
 
                 const ratio_w: f16 = 1 / min_w;
                 const ratio_h: f16 = 1 / min_h;
-                const slots = try alloc.dupe(Spatial.Slot, sp.slots);
+                const slots = alloc.dupe(Spatial.Slot, sp.slots) catch return error.WriteFailed;
                 for (slots) |*slot| {
                     slot.x *= ratio_w;
                     slot.y *= ratio_h;
@@ -1168,9 +1232,9 @@ pub fn SplitTree(comptime V: type) type {
                 width *= cell_width;
                 height *= cell_height;
 
-                const rows = try alloc.alloc([]u8, height);
+                const rows = alloc.alloc([]u8, height) catch return error.WriteFailed;
                 for (0..rows.len) |y| {
-                    rows[y] = try alloc.alloc(u8, width + 1);
+                    rows[y] = alloc.alloc(u8, width + 1) catch return error.WriteFailed;
                     @memset(rows[y], ' ');
                     rows[y][width] = '\n';
                 }
@@ -1223,7 +1287,7 @@ pub fn SplitTree(comptime V: type) type {
                 const label: []const u8 = if (@hasDecl(View, "splitTreeLabel"))
                     node.leaf.splitTreeLabel()
                 else
-                    try std.fmt.bufPrint(&buf, "{d}", .{handle});
+                    std.mem.print(&buf, "{d}", .{handle}) catch return error.WriteFailed;
 
                 // Draw the handle in the center
                 const x_mid = width / 2 + x;
@@ -1231,7 +1295,7 @@ pub fn SplitTree(comptime V: type) type {
                 const label_width = label.len;
                 const label_start = x_mid - label_width / 2;
                 const row = grid[y_mid][label_start..];
-                _ = try std.fmt.bufPrint(row, "{s}", .{label});
+                _ = std.mem.print(row, "{s}", .{label}) catch return error.WriteFailed;
             }
 
             // Output every row
@@ -1248,7 +1312,7 @@ pub fn SplitTree(comptime V: type) type {
 
         fn viewRef(view: *View, gpa: Allocator) Allocator.Error!*View {
             const func = @typeInfo(@TypeOf(View.ref)).@"fn";
-            return switch (func.params.len) {
+            return switch (func.param_types.len) {
                 1 => view.ref(),
                 2 => try view.ref(gpa),
                 else => @compileError("invalid view ref function"),
@@ -1257,7 +1321,7 @@ pub fn SplitTree(comptime V: type) type {
 
         fn viewUnref(view: *View, gpa: Allocator) void {
             const func = @typeInfo(@TypeOf(View.unref)).@"fn";
-            switch (func.params.len) {
+            switch (func.param_types.len) {
                 1 => view.unref(),
                 2 => view.unref(gpa),
                 else => @compileError("invalid view unref function"),
@@ -1333,13 +1397,43 @@ const TestView = struct {
     }
 };
 
+test "SplitTree: isSplit" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // Empty tree should not be split
+    var empty: TestTree = .empty;
+    defer empty.deinit();
+    try testing.expect(!empty.isSplit());
+
+    // Single node tree should not be split
+    var v1: TestView = .{ .label = "A" };
+    var single: TestTree = try TestTree.init(alloc, &v1);
+    defer single.deinit();
+    try testing.expect(!single.isSplit());
+
+    // Split tree should be split
+    var v2: TestView = .{ .label = "B" };
+    var tree2: TestTree = try TestTree.init(alloc, &v2);
+    defer tree2.deinit();
+    var split = try single.split(
+        alloc,
+        .root,
+        .right,
+        0.5,
+        &tree2,
+    );
+    defer split.deinit();
+    try testing.expect(split.isSplit());
+}
+
 test "SplitTree: empty tree" {
     const testing = std.testing;
     const alloc = testing.allocator;
     var t: TestTree = .empty;
     defer t.deinit();
 
-    const str = try std.fmt.allocPrint(alloc, "{}", .{t});
+    const str = try alloc.print("{f}", .{t});
     defer alloc.free(str);
     try testing.expectEqualStrings(str,
         \\empty
@@ -1353,7 +1447,7 @@ test "SplitTree: single node" {
     var t: TestTree = try .init(alloc, &v);
     defer t.deinit();
 
-    const str = try std.fmt.allocPrint(alloc, "{diagram}", .{t});
+    const str = try alloc.print("{f}", .{std.fmt.alt(t, .formatDiagram)});
     defer alloc.free(str);
     try testing.expectEqualStrings(str,
         \\+---+
@@ -1383,7 +1477,7 @@ test "SplitTree: split horizontal" {
     defer t3.deinit();
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{}", .{t3});
+        const str = try alloc.print("{f}", .{t3});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+---++---+
@@ -1415,7 +1509,7 @@ test "SplitTree: split horizontal" {
     defer t4.deinit();
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{}", .{t4});
+        const str = try alloc.print("{f}", .{t4});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+--------++---++---+
@@ -1449,7 +1543,7 @@ test "SplitTree: split horizontal" {
     defer t5.deinit();
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{}", .{t5});
+        const str = try alloc.print("{f}", .{t5});
         defer alloc.free(str);
         try testing.expectEqualStrings(
             \\+------------------++--------++---++---+
@@ -1547,7 +1641,7 @@ test "SplitTree: split vertical" {
     );
     defer t3.deinit();
 
-    const str = try std.fmt.allocPrint(alloc, "{diagram}", .{t3});
+    const str = try alloc.print("{f}", .{std.fmt.alt(t3, .formatDiagram)});
     defer alloc.free(str);
     try testing.expectEqualStrings(str,
         \\+---+
@@ -1583,7 +1677,7 @@ test "SplitTree: split horizontal with zero ratio" {
     const split = splitAB;
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{diagram}", .{split});
+        const str = try alloc.print("{f}", .{std.fmt.alt(split, .formatDiagram)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+---+
@@ -1617,7 +1711,7 @@ test "SplitTree: split vertical with zero ratio" {
     const split = splitAB;
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{diagram}", .{split});
+        const str = try alloc.print("{f}", .{std.fmt.alt(split, .formatDiagram)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+---+
@@ -1651,7 +1745,7 @@ test "SplitTree: split horizontal with full width" {
     const split = splitAB;
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{diagram}", .{split});
+        const str = try alloc.print("{f}", .{std.fmt.alt(split, .formatDiagram)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+---+
@@ -1685,7 +1779,7 @@ test "SplitTree: split vertical with full width" {
     const split = splitAB;
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{diagram}", .{split});
+        const str = try alloc.print("{f}", .{std.fmt.alt(split, .formatDiagram)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+---+
@@ -1727,7 +1821,7 @@ test "SplitTree: remove leaf" {
     );
     defer t4.deinit();
 
-    const str = try std.fmt.allocPrint(alloc, "{diagram}", .{t4});
+    const str = try alloc.print("{f}", .{std.fmt.alt(t4, .formatDiagram)});
     defer alloc.free(str);
     try testing.expectEqualStrings(str,
         \\+---+
@@ -1772,7 +1866,7 @@ test "SplitTree: split twice, remove intermediary" {
     defer split2.deinit();
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{diagram}", .{split2});
+        const str = try alloc.print("{f}", .{std.fmt.alt(split2, .formatDiagram)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+---++---+
@@ -1798,7 +1892,7 @@ test "SplitTree: split twice, remove intermediary" {
     defer split3.deinit();
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{diagram}", .{split3});
+        const str = try alloc.print("{f}", .{std.fmt.alt(split3, .formatDiagram)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+---+
@@ -1815,7 +1909,7 @@ test "SplitTree: split twice, remove intermediary" {
     // never crash. We don't test the result is correct, this just verifies
     // we don't hit any assertion failures.
     for (0..split2.nodes.len) |i| {
-        var t = try split2.remove(alloc, @enumFromInt(i));
+        var t = try split2.remove(alloc, @fromBackingInt(@intCast(i)));
         t.deinit();
     }
 }
@@ -1883,7 +1977,7 @@ test "SplitTree: spatial goto" {
     const split = splitBD;
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{diagram}", .{split});
+        const str = try alloc.print("{f}", .{std.fmt.alt(split, .formatDiagram)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+---++---+
@@ -1938,12 +2032,66 @@ test "SplitTree: spatial goto" {
         try testing.expectEqualStrings("A", view.label);
     }
 
+    // Spatial A => left (wrapped)
+    {
+        const target = (try split.goto(
+            alloc,
+            from: {
+                var it = split.iterator();
+                break :from while (it.next()) |entry| {
+                    if (std.mem.eql(u8, entry.view.label, "A")) {
+                        break entry.handle;
+                    }
+                } else return error.NotFound;
+            },
+            .{ .spatial = .left },
+        )).?;
+        const view = split.nodes[target.idx()].leaf;
+        try testing.expectEqualStrings("B", view.label);
+    }
+
+    // Spatial B => right (wrapped)
+    {
+        const target = (try split.goto(
+            alloc,
+            from: {
+                var it = split.iterator();
+                break :from while (it.next()) |entry| {
+                    if (std.mem.eql(u8, entry.view.label, "B")) {
+                        break entry.handle;
+                    }
+                } else return error.NotFound;
+            },
+            .{ .spatial = .right },
+        )).?;
+        const view = split.nodes[target.idx()].leaf;
+        try testing.expectEqualStrings("A", view.label);
+    }
+
+    // Spatial C => down (wrapped)
+    {
+        const target = (try split.goto(
+            alloc,
+            from: {
+                var it = split.iterator();
+                break :from while (it.next()) |entry| {
+                    if (std.mem.eql(u8, entry.view.label, "C")) {
+                        break entry.handle;
+                    }
+                } else return error.NotFound;
+            },
+            .{ .spatial = .down },
+        )).?;
+        const view = split.nodes[target.idx()].leaf;
+        try testing.expectEqualStrings("A", view.label);
+    }
+
     // Equalize
     var equal = try split.equalize(alloc);
     defer equal.deinit();
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{diagram}", .{equal});
+        const str = try alloc.print("{f}", .{std.fmt.alt(equal, .formatDiagram)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+---++---+
@@ -1979,7 +2127,7 @@ test "SplitTree: resize" {
     defer split.deinit();
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{diagram}", .{split});
+        const str = try alloc.print("{f}", .{std.fmt.alt(split, .formatDiagram)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+---++---+
@@ -2005,12 +2153,187 @@ test "SplitTree: resize" {
             0.25,
         );
         defer resized.deinit();
-        const str = try std.fmt.allocPrint(alloc, "{diagram}", .{resized});
+        const str = try alloc.print("{f}", .{std.fmt.alt(resized, .formatDiagram)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\+-------------++---+
             \\|      A      || B |
             \\+-------------++---+
+            \\
+        );
+    }
+
+    // Resize the other direction (negative ratio)
+    {
+        var resized = try split.resize(
+            alloc,
+            at: {
+                var it = split.iterator();
+                break :at while (it.next()) |entry| {
+                    if (std.mem.eql(u8, entry.view.label, "B")) {
+                        break entry.handle;
+                    }
+                } else return error.NotFound;
+            },
+            .horizontal, // resize left
+            -0.25,
+        );
+        defer resized.deinit();
+        const str = try alloc.print("{f}", .{std.fmt.alt(resized, .formatDiagram)});
+        defer alloc.free(str);
+        try testing.expectEqualStrings(str,
+            \\+---++-------------+
+            \\| A ||      B      |
+            \\+---++-------------+
+            \\
+        );
+    }
+}
+
+test "SplitTree: resize nested split" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var v1: TestTree.View = .{ .label = "A" };
+    var t1: TestTree = try .init(alloc, &v1);
+    defer t1.deinit();
+    var v2: TestTree.View = .{ .label = "B" };
+    var t2: TestTree = try .init(alloc, &v2);
+    defer t2.deinit();
+    var v3: TestTree.View = .{ .label = "C" };
+    var t3: TestTree = try .init(alloc, &v3);
+    defer t3.deinit();
+
+    // A | B vertical
+    var splitAB = try t1.split(
+        alloc,
+        .root, // at root
+        .down, // split down
+        0.5,
+        &t2, // insert t2
+    );
+    defer splitAB.deinit();
+
+    var splitBC = try splitAB.split(
+        alloc,
+        at: {
+            var it = splitAB.iterator();
+            break :at while (it.next()) |entry| {
+                if (std.mem.eql(u8, entry.view.label, "B")) {
+                    break entry.handle;
+                }
+            } else return error.NotFound;
+        },
+        .down, // split down
+        0.5,
+        &t3, // insert t3
+    );
+    defer splitBC.deinit();
+
+    {
+        const str = try alloc.print("{f}", .{std.fmt.alt(splitBC, .formatDiagram)});
+        defer alloc.free(str);
+        try testing.expectEqualStrings(str,
+            \\+---+
+            \\|   |
+            \\|   |
+            \\| A |
+            \\|   |
+            \\+---+
+            \\+---+
+            \\| B |
+            \\+---+
+            \\+---+
+            \\| C |
+            \\+---+
+            \\
+        );
+    }
+
+    // Resize
+    {
+        var resized = try splitBC.resize(
+            alloc,
+            at: {
+                var it = splitBC.iterator();
+                break :at while (it.next()) |entry| {
+                    if (std.mem.eql(u8, entry.view.label, "B")) {
+                        break entry.handle;
+                    }
+                } else return error.NotFound;
+            },
+            .vertical, // resize down
+            0.125,
+        );
+        defer resized.deinit();
+        const str = try alloc.print("{f}", .{std.fmt.alt(resized, .formatDiagram)});
+        defer alloc.free(str);
+        try testing.expectEqualStrings(str,
+            \\+---+
+            \\|   |
+            \\|   |
+            \\|   |
+            \\|   |
+            \\|   |
+            \\| A |
+            \\|   |
+            \\|   |
+            \\|   |
+            \\|   |
+            \\+---+
+            \\+---+
+            \\|   |
+            \\|   |
+            \\|   |
+            \\| B |
+            \\|   |
+            \\|   |
+            \\|   |
+            \\+---+
+            \\+---+
+            \\| C |
+            \\+---+
+            \\
+        );
+    }
+
+    // Resize the other direction (negative ratio)
+    {
+        var resized = try splitBC.resize(
+            alloc,
+            at: {
+                var it = splitBC.iterator();
+                break :at while (it.next()) |entry| {
+                    if (std.mem.eql(u8, entry.view.label, "B")) {
+                        break entry.handle;
+                    }
+                } else return error.NotFound;
+            },
+            .vertical, // resize up
+            -0.0833,
+        );
+        defer resized.deinit();
+        const str = try alloc.print("{f}", .{std.fmt.alt(resized, .formatDiagram)});
+        defer alloc.free(str);
+        try testing.expectEqualStrings(str,
+            \\+---+
+            \\|   |
+            \\|   |
+            \\|   |
+            \\| A |
+            \\|   |
+            \\|   |
+            \\|   |
+            \\+---+
+            \\+---+
+            \\| B |
+            \\+---+
+            \\+---+
+            \\|   |
+            \\|   |
+            \\| C |
+            \\|   |
+            \\+---+
             \\
         );
     }
@@ -2026,7 +2349,7 @@ test "SplitTree: clone empty tree" {
     defer t2.deinit();
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{}", .{t2});
+        const str = try alloc.print("{f}", .{t2});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\empty
@@ -2064,7 +2387,7 @@ test "SplitTree: zoom" {
     });
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{text}", .{split});
+        const str = try alloc.print("{f}", .{std.fmt.alt(split, .formatText)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\split (layout: horizontal, ratio: 0.50)
@@ -2079,7 +2402,7 @@ test "SplitTree: zoom" {
     defer clone.deinit();
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{text}", .{clone});
+        const str = try alloc.print("{f}", .{std.fmt.alt(clone, .formatText)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\split (layout: horizontal, ratio: 0.50)
@@ -2122,7 +2445,7 @@ test "SplitTree: split resets zoom" {
     defer split.deinit();
 
     {
-        const str = try std.fmt.allocPrint(alloc, "{text}", .{split});
+        const str = try alloc.print("{f}", .{std.fmt.alt(split, .formatText)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\split (layout: horizontal, ratio: 0.50)
@@ -2178,7 +2501,7 @@ test "SplitTree: remove and zoom" {
         defer removed.deinit();
         try testing.expect(removed.zoomed == null);
 
-        const str = try std.fmt.allocPrint(alloc, "{text}", .{removed});
+        const str = try alloc.print("{f}", .{std.fmt.alt(removed, .formatText)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\leaf: B
@@ -2201,7 +2524,7 @@ test "SplitTree: remove and zoom" {
         );
         defer removed.deinit();
 
-        const str = try std.fmt.allocPrint(alloc, "{text}", .{removed});
+        const str = try alloc.print("{f}", .{std.fmt.alt(removed, .formatText)});
         defer alloc.free(str);
         try testing.expectEqualStrings(str,
             \\(zoomed) leaf: A

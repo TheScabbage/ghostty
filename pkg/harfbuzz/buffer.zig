@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("c.zig").c;
+const c = @import("hb_c");
 const common = @import("common.zig");
 const Error = @import("errors.zig").Error;
 const Direction = common.Direction;
@@ -39,13 +39,13 @@ pub const Buffer = struct {
     /// Sets the type of buffer contents. Buffers are either empty, contain
     /// characters (before shaping), or contain glyphs (the result of shaping).
     pub fn setContentType(self: Buffer, ct: ContentType) void {
-        c.hb_buffer_set_content_type(self.handle, @intFromEnum(ct));
+        c.hb_buffer_set_content_type(self.handle, @backingInt(ct));
     }
 
     /// Fetches the type of buffer contents. Buffers are either empty, contain
     /// characters (before shaping), or contain glyphs (the result of shaping).
     pub fn getContentType(self: Buffer) ContentType {
-        return @enumFromInt(c.hb_buffer_get_content_type(self.handle));
+        return @fromBackingInt(c.hb_buffer_get_content_type(self.handle));
     }
 
     /// Appends a character with the Unicode value of codepoint to buffer,
@@ -144,12 +144,12 @@ pub const Buffer = struct {
     /// direction is not the same as keeping the text in logical order and
     /// shaping with RTL direction.
     pub fn setDirection(self: Buffer, dir: Direction) void {
-        c.hb_buffer_set_direction(self.handle, @intFromEnum(dir));
+        c.hb_buffer_set_direction(self.handle, @backingInt(dir));
     }
 
     /// See hb_buffer_set_direction()
     pub fn getDirection(self: Buffer) Direction {
-        return @enumFromInt(c.hb_buffer_get_direction(self.handle));
+        return @fromBackingInt(c.hb_buffer_get_direction(self.handle));
     }
 
     /// Sets the script of buffer to script.
@@ -162,12 +162,12 @@ pub const Buffer = struct {
     /// hb_script_from_string() or hb_script_from_iso15924_tag() to get the
     /// corresponding script from an ISO 15924 script tag.
     pub fn setScript(self: Buffer, script: Script) void {
-        c.hb_buffer_set_script(self.handle, @intFromEnum(script));
+        c.hb_buffer_set_script(self.handle, @backingInt(script));
     }
 
     /// See hb_buffer_set_script()
     pub fn getScript(self: Buffer) Script {
-        return @enumFromInt(c.hb_buffer_get_script(self.handle));
+        return @fromBackingInt(c.hb_buffer_get_script(self.handle));
     }
 
     /// Sets the language of buffer to language .
@@ -238,6 +238,12 @@ pub const Buffer = struct {
     pub fn guessSegmentProperties(self: Buffer) void {
         c.hb_buffer_guess_segment_properties(self.handle);
     }
+
+    /// Sets the cluster level of a buffer. The `ClusterLevel` dictates one
+    /// aspect of how HarfBuzz will treat non-base characters during shaping.
+    pub fn setClusterLevel(self: Buffer, level: ClusterLevel) void {
+        c.hb_buffer_set_cluster_level(self.handle, @backingInt(level));
+    }
 };
 
 /// The type of hb_buffer_t contents.
@@ -250,6 +256,36 @@ pub const ContentType = enum(u2) {
 
     /// The buffer contains output glyphs (after shaping).
     glyphs = c.HB_BUFFER_CONTENT_TYPE_GLYPHS,
+};
+
+/// Data type for holding HarfBuzz's clustering behavior options. The cluster
+/// level dictates one aspect of how HarfBuzz will treat non-base characters
+/// during shaping.
+pub const ClusterLevel = enum(u2) {
+    /// In `monotone_graphemes`, non-base characters are merged into the
+    /// cluster of the base character that precedes them. There is also cluster
+    /// merging every time the clusters will otherwise become non-monotone.
+    /// This is the default cluster level.
+    monotone_graphemes = c.HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES,
+
+    /// In `monotone_characters`, non-base characters are initially assigned
+    /// their own cluster values, which are not merged into preceding base
+    /// clusters. This allows HarfBuzz to perform additional operations like
+    /// reorder sequences of adjacent marks. The output is still monotone, but
+    /// the cluster values are more granular.
+    monotone_characters = c.HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS,
+
+    /// In `characters`, non-base characters are assigned their own cluster
+    /// values, which are not merged into preceding base clusters. Moreover,
+    /// the cluster values are not merged into monotone order. This is the most
+    /// granular cluster level, and it is useful for clients that need to know
+    /// the exact cluster values of each character, but is harder to use for
+    /// clients, since clusters might appear in any order.
+    characters = c.HB_BUFFER_CLUSTER_LEVEL_CHARACTERS,
+
+    // HarfBuzz 11.0.0 added HB_BUFFER_CLUSTER_LEVEL_GRAPHEMES. It isn't
+    // listed here because a field referencing it would fail to compile
+    // against an older system HarfBuzz (-fsys=harfbuzz), and nothing uses it.
 };
 
 /// The hb_glyph_info_t is the structure that holds information about the

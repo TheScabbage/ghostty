@@ -1,11 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const glslang = @import("glslang");
 const spvcross = @import("spirv_cross");
 const configpkg = @import("../config.zig");
+const compat_file = @import("../lib/compat/file.zig");
+const global = @import("../global.zig");
 
 const log = std.log.scoped(.shadertoy);
 
@@ -25,7 +26,19 @@ pub const Uniforms = extern struct {
     previous_cursor: [4]f32 align(16),
     current_cursor_color: [4]f32 align(16),
     previous_cursor_color: [4]f32 align(16),
+    current_cursor_style: i32 align(4),
+    previous_cursor_style: i32 align(4),
+    cursor_visible: i32 align(4),
     cursor_change_time: f32 align(4),
+    time_focus: f32 align(4),
+    focus: i32 align(4),
+    palette: [256][4]f32 align(16),
+    background_color: [4]f32 align(16),
+    foreground_color: [4]f32 align(16),
+    cursor_color: [4]f32 align(16),
+    cursor_text: [4]f32 align(16),
+    selection_foreground_color: [4]f32 align(16),
+    selection_background_color: [4]f32 align(16),
 };
 
 /// The target to load shaders for.
@@ -38,8 +51,8 @@ pub fn loadFromFiles(
     paths: configpkg.RepeatablePath,
     target: Target,
 ) ![]const [:0]const u8 {
-    var list = std.ArrayList([:0]const u8).init(alloc_gpa);
-    defer list.deinit();
+    var list: std.ArrayList([:0]const u8) = .empty;
+    defer list.deinit(alloc_gpa);
     errdefer for (list.items) |shader| alloc_gpa.free(shader);
 
     for (paths.value.items) |item| {
@@ -56,10 +69,10 @@ pub fn loadFromFiles(
             return err;
         };
         log.info("loaded custom shader path={s}", .{path});
-        try list.append(shader);
+        try list.append(alloc_gpa, shader);
     }
 
-    return try list.toOwnedSlice();
+    return try list.toOwnedSlice(alloc_gpa);
 }
 
 /// Load a single shader from a file and convert it to the target language
@@ -73,34 +86,33 @@ pub fn loadFromFile(
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // Load the shader file
-    const cwd = std.fs.cwd();
-    const file = try cwd.openFile(path, .{});
-    defer file.close();
-
     // Read it all into memory -- we don't expect shaders to be large.
-    var buf_reader = std.io.bufferedReader(file.reader());
-    const src = try buf_reader.reader().readAllAlloc(
-        alloc,
-        4 * 1024 * 1024, // 4MB
-    );
+    const src = src: {
+        // Load the shader file
+        const cwd = std.Io.Dir.cwd();
+        const file = try cwd.openFile(global.io(), path, .{});
+        defer file.close(global.io());
+        break :src try compat_file.readToEndAlloc(
+            file,
+            alloc,
+            4 * 1024 * 1024, // 4MB
+        );
+    };
 
     // Convert to full GLSL
     const glsl: [:0]const u8 = glsl: {
-        var list = std.ArrayList(u8).init(alloc);
-        try glslFromShader(list.writer(), src);
-        try list.append(0);
-        break :glsl list.items[0 .. list.items.len - 1 :0];
+        var stream: std.Io.Writer.Allocating = .init(alloc);
+        try glslFromShader(&stream.writer, src);
+        try stream.writer.writeByte(0);
+        break :glsl stream.written()[0 .. stream.written().len - 1 :0];
     };
 
     // Convert to SPIR-V
     const spirv: []const u8 = spirv: {
-        // SpirV pointer must be aligned to 4 bytes since we expect
-        // a slice of words.
-        var list = std.ArrayListAligned(u8, @alignOf(u32)).init(alloc);
+        var stream: std.Io.Writer.Allocating = .init(alloc);
         var errlog: SpirvLog = .{ .alloc = alloc };
         defer errlog.deinit();
-        spirvFromGlsl(list.writer(), &errlog, glsl) catch |err| {
+        spirvFromGlsl(&stream.writer, &errlog, glsl) catch |err| {
             if (errlog.info.len > 0 or errlog.debug.len > 0) {
                 log.warn("spirv error path={s} info={s} debug={s}", .{
                     path,
@@ -111,6 +123,11 @@ pub fn loadFromFile(
 
             return err;
         };
+
+        // SpirV pointer must be aligned to 4 bytes since we expect
+        // a slice of words.
+        var list: std.array_list.Aligned(u8, .of(u32)) = .empty;
+        try list.appendSlice(alloc, stream.written());
         break :spirv list.items;
     };
 
@@ -129,7 +146,7 @@ pub fn loadFromFile(
 /// mainImage function and don't define any of the uniforms. This function
 /// will convert the ShaderToy shader into a valid GLSL shader that can be
 /// compiled and linked.
-pub fn glslFromShader(writer: anytype, src: []const u8) !void {
+pub fn glslFromShader(writer: *std.Io.Writer, src: []const u8) !void {
     const prefix = @embedFile("shaders/shadertoy_prefix.glsl");
     try writer.writeAll(prefix);
     try writer.writeAll("\n\n");
@@ -138,7 +155,7 @@ pub fn glslFromShader(writer: anytype, src: []const u8) !void {
 
 /// Convert a GLSL shader into SPIR-V assembly.
 pub fn spirvFromGlsl(
-    writer: anytype,
+    writer: *std.Io.Writer,
     errlog: ?*SpirvLog,
     src: [:0]const u8,
 ) !void {
@@ -208,8 +225,8 @@ pub const SpirvLog = struct {
         const debug = try shader.getDebugInfoLog();
         self.info = "";
         self.debug = "";
-        if (info.len > 0) self.info = try self.alloc.dupeZ(u8, info);
-        if (debug.len > 0) self.debug = try self.alloc.dupeZ(u8, debug);
+        if (info.len > 0) self.info = try self.alloc.dupeSentinel(u8, info, 0);
+        if (debug.len > 0) self.debug = try self.alloc.dupeSentinel(u8, debug, 0);
     }
 
     fn fromProgram(self: *SpirvLog, program: *glslang.Program) !void {
@@ -217,8 +234,8 @@ pub const SpirvLog = struct {
         const debug = try program.getDebugInfoLog();
         self.info = "";
         self.debug = "";
-        if (info.len > 0) self.info = try self.alloc.dupeZ(u8, info);
-        if (debug.len > 0) self.debug = try self.alloc.dupeZ(u8, debug);
+        if (info.len > 0) self.info = try self.alloc.dupeSentinel(u8, info, 0);
+        if (debug.len > 0) self.debug = try self.alloc.dupeSentinel(u8, debug, 0);
     }
 };
 
@@ -326,15 +343,80 @@ fn spvCross(
         return error.SpvcFailed;
     }
 
-    return try alloc.dupeZ(u8, std.mem.sliceTo(result, 0));
+    return try alloc.dupeSentinel(u8, std.mem.sliceTo(result, 0), 0);
 }
 
 /// Convert ShaderToy shader to null-terminated glsl for testing.
 fn testGlslZ(alloc: Allocator, src: []const u8) ![:0]const u8 {
-    var list = std.ArrayList(u8).init(alloc);
-    defer list.deinit();
-    try glslFromShader(list.writer(), src);
-    return try list.toOwnedSliceSentinel(0);
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    try glslFromShader(&buf.writer, src);
+    return try buf.toOwnedSliceSentinel(0);
+}
+
+test "custom shader selection uniform layout matches compiled GLSL" {
+    const testing = std.testing;
+    const c = spvcross.c;
+    const src = try testGlslZ(testing.allocator,
+        \\void mainImage(out vec4 color, in vec2 pixel) {
+        \\    color = vec4(iSelectionForegroundColor + iSelectionBackgroundColor, 1.0);
+        \\}
+    );
+    defer testing.allocator.free(src);
+
+    var buf: [4096 * 4]u8 align(4) = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try spirvFromGlsl(&writer, null, src);
+
+    var ctx: c.spvc_context = undefined;
+    try testing.expectEqual(c.SPVC_SUCCESS, c.spvc_context_create(&ctx));
+    defer c.spvc_context_destroy(ctx);
+    var ir: c.spvc_parsed_ir = undefined;
+    try testing.expectEqual(c.SPVC_SUCCESS, c.spvc_context_parse_spirv(
+        ctx,
+        @ptrCast(&buf),
+        writer.buffered().len / 4,
+        &ir,
+    ));
+    var compiler: c.spvc_compiler = undefined;
+    try testing.expectEqual(c.SPVC_SUCCESS, c.spvc_context_create_compiler(
+        ctx,
+        c.SPVC_BACKEND_NONE,
+        ir,
+        c.SPVC_CAPTURE_MODE_TAKE_OWNERSHIP,
+        &compiler,
+    ));
+    var resources: c.spvc_resources = undefined;
+    try testing.expectEqual(c.SPVC_SUCCESS, c.spvc_compiler_create_shader_resources(compiler, &resources));
+    var blocks: [*c]const c.spvc_reflected_resource = undefined;
+    var count: usize = 0;
+    try testing.expectEqual(c.SPVC_SUCCESS, c.spvc_resources_get_resource_list_for_type(
+        resources,
+        c.SPVC_RESOURCE_TYPE_UNIFORM_BUFFER,
+        &blocks,
+        &count,
+    ));
+    try testing.expectEqual(@as(usize, 1), count);
+    const id = blocks[0].base_type_id;
+    const typ = c.spvc_compiler_get_type_handle(compiler, id);
+
+    inline for (.{
+        .{ "selection_foreground_color", "iSelectionForegroundColor" },
+        .{ "selection_background_color", "iSelectionBackgroundColor" },
+    }) |field| {
+        var found = false;
+        for (0..c.spvc_type_get_num_member_types(typ)) |i| {
+            const index: c_uint = @intCast(i);
+            const name = std.mem.span(c.spvc_compiler_get_member_name(compiler, id, index));
+            if (!std.mem.eql(u8, field[1], name)) continue;
+            var offset: c_uint = 0;
+            try testing.expectEqual(c.SPVC_SUCCESS, c.spvc_compiler_type_struct_member_offset(compiler, typ, index, &offset));
+            try testing.expectEqual(@offsetOf(Uniforms, field[0]), offset);
+            found = true;
+            break;
+        }
+        try testing.expect(found);
+    }
 }
 
 test "spirv" {
@@ -345,9 +427,8 @@ test "spirv" {
     defer alloc.free(src);
 
     var buf: [4096 * 4]u8 = undefined;
-    var buf_stream = std.io.fixedBufferStream(&buf);
-    const writer = buf_stream.writer();
-    try spirvFromGlsl(writer, null, src);
+    var writer: std.Io.Writer = .fixed(&buf);
+    try spirvFromGlsl(&writer, null, src);
 }
 
 test "spirv invalid" {
@@ -358,12 +439,11 @@ test "spirv invalid" {
     defer alloc.free(src);
 
     var buf: [4096 * 4]u8 = undefined;
-    var buf_stream = std.io.fixedBufferStream(&buf);
-    const writer = buf_stream.writer();
+    var writer: std.Io.Writer = .fixed(&buf);
 
     var errlog: SpirvLog = .{ .alloc = alloc };
     defer errlog.deinit();
-    try testing.expectError(error.GlslangFailed, spirvFromGlsl(writer, &errlog, src));
+    try testing.expectError(error.GlslangFailed, spirvFromGlsl(&writer, &errlog, src));
     try testing.expect(errlog.info.len > 0);
 }
 
@@ -374,9 +454,14 @@ test "shadertoy to msl" {
     const src = try testGlslZ(alloc, test_crt);
     defer alloc.free(src);
 
-    var spvlist = std.ArrayListAligned(u8, @alignOf(u32)).init(alloc);
-    defer spvlist.deinit();
-    try spirvFromGlsl(spvlist.writer(), null, src);
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    try spirvFromGlsl(&buf.writer, null, src);
+
+    // TODO: Replace this with an aligned version of Writer.Allocating
+    var spvlist: std.array_list.Aligned(u8, .of(u32)) = .empty;
+    defer spvlist.deinit(alloc);
+    try spvlist.appendSlice(alloc, buf.written());
 
     const msl = try mslFromSpv(alloc, spvlist.items);
     defer alloc.free(msl);
@@ -389,9 +474,14 @@ test "shadertoy to glsl" {
     const src = try testGlslZ(alloc, test_crt);
     defer alloc.free(src);
 
-    var spvlist = std.ArrayListAligned(u8, @alignOf(u32)).init(alloc);
-    defer spvlist.deinit();
-    try spirvFromGlsl(spvlist.writer(), null, src);
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    try spirvFromGlsl(&buf.writer, null, src);
+
+    // TODO: Replace this with an aligned version of Writer.Allocating
+    var spvlist: std.array_list.Aligned(u8, .of(u32)) = .empty;
+    defer spvlist.deinit(alloc);
+    try spvlist.appendSlice(alloc, buf.written());
 
     const glsl = try glslFromSpv(alloc, spvlist.items);
     defer alloc.free(glsl);
@@ -401,3 +491,4 @@ test "shadertoy to glsl" {
 
 const test_crt = @embedFile("shaders/test_shadertoy_crt.glsl");
 const test_invalid = @embedFile("shaders/test_shadertoy_invalid.glsl");
+const test_focus = @embedFile("shaders/test_shadertoy_focus.glsl");

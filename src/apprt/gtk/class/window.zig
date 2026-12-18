@@ -1,6 +1,6 @@
 const std = @import("std");
 const build_config = @import("../../../build_config.zig");
-const assert = std.debug.assert;
+const assert = @import("../../../quirks.zig").inlineAssert;
 const adw = @import("adw");
 const gdk = @import("gdk");
 const gio = @import("gio");
@@ -16,7 +16,6 @@ const input = @import("../../../input.zig");
 const CoreSurface = @import("../../../Surface.zig");
 const ext = @import("../ext.zig");
 const gtk_version = @import("../gtk_version.zig");
-const adw_version = @import("../adw_version.zig");
 const gresource = @import("../build/gresource.zig");
 const winprotopkg = @import("../winproto.zig");
 const Common = @import("../class.zig").Common;
@@ -28,8 +27,10 @@ const Surface = @import("surface.zig").Surface;
 const Tab = @import("tab.zig").Tab;
 const DebugWarning = @import("debug_warning.zig").DebugWarning;
 const CommandPalette = @import("command_palette.zig").CommandPalette;
-const InspectorWindow = @import("inspector_window.zig").InspectorWindow;
 const WeakRef = @import("../weak_ref.zig").WeakRef;
+const TitleDialog = @import("title_dialog.zig").TitleDialog;
+const TabColorDialog = @import("tab_color_dialog.zig").TabColorDialog;
+const Overrides = @import("Overrides.zig");
 
 const log = std.log.scoped(.gtk_ghostty_window);
 
@@ -166,6 +167,20 @@ pub const Window = extern struct {
             );
         };
 
+        pub const @"tabs-inverted" = struct {
+            pub const name = "tabs-inverted";
+            const impl = gobject.ext.defineProperty(name, Self, bool, .{
+                .default = false,
+                .accessor = gobject.ext.typedAccessor(
+                    Self,
+                    bool,
+                    .{
+                        .getter = Self.getTabsInverted,
+                    },
+                ),
+            });
+        };
+
         pub const @"tabs-wide" = struct {
             pub const name = "tabs-wide";
             const impl = gobject.ext.defineProperty(
@@ -214,12 +229,32 @@ pub const Window = extern struct {
                 },
             );
         };
+
+        pub const @"title-override" = struct {
+            pub const name = "title-override";
+            const impl = gobject.ext.defineProperty(
+                name,
+                Self,
+                ?[:0]const u8,
+                .{
+                    .default = null,
+                    .accessor = C.privateStringFieldAccessor("title_override"),
+                },
+            );
+        };
     };
 
     const Private = struct {
         /// Whether this window is a quick terminal. If it is then it
         /// behaves slightly differently under certain scenarios.
         quick_terminal: bool = false,
+
+        /// Whether or not this window has had its opacity overridden to be
+        /// fully opaque. Set by the `toggle_background_opacity` action.
+        background_opaque: bool = false,
+
+        /// Timeout source to react to this window becoming (in)active.
+        handle_active_state_source: ?c_uint = null,
 
         /// The window decoration override. If this is not set then we'll
         /// inherit whatever the config has. This allows overriding the
@@ -247,11 +282,22 @@ pub const Window = extern struct {
         /// For now, this logic is more similar to our legacy GTK side.
         surface_init: bool = false,
 
+        /// True if the running program requested a resize (see
+        /// resizeSurface) that toplevelComputeSize should not override.
+        resize_requested: bool = false,
+
         /// See tabOverviewOpen for why we have this.
         tab_overview_focus_timer: ?c_uint = null,
 
         /// A weak reference to a command palette.
         command_palette: WeakRef(CommandPalette) = .empty,
+
+        /// Tab page that the context menu was opened for.
+        /// setup by `setup-menu`.
+        context_menu_page: ?*adw.TabPage = null,
+
+        /// The manually overridden title.
+        title_override: ?[:0]const u8 = null,
 
         // Template bindings
         tab_overview: *adw.TabOverview,
@@ -263,10 +309,31 @@ pub const Window = extern struct {
         pub var offset: c_int = 0;
     };
 
-    pub fn new(app: *Application) *Self {
-        return gobject.ext.newInstance(Self, .{
+    pub fn new(
+        app: *Application,
+        overrides: struct {
+            title: ?[:0]const u8 = null,
+
+            pub const none: @This() = .{};
+        },
+    ) *Self {
+        // The role must be set at construction. Set on the class, it does
+        // not reach the accessible, and screen readers can't find the
+        // window.
+        const win = gobject.ext.newInstance(Self, .{
             .application = app,
+            .@"accessible-role" = gtk.AccessibleRole.window,
         });
+
+        if (overrides.title) |title| {
+            // If the overrides have a title set, we set that immediately
+            // so that any applications inspecting the window states see an
+            // immediate title set when the window appears, rather than waiting
+            // possibly a few event loop ticks for it to sync from the surface.
+            win.as(gtk.Window).setTitle(title);
+        }
+
+        return win;
     }
 
     fn init(self: *Self, _: *Class) callconv(.c) void {
@@ -275,10 +342,14 @@ pub const Window = extern struct {
         // If our configuration is null then we get the configuration
         // from the application.
         const priv = self.private();
-        if (priv.config == null) {
+
+        const config = config: {
+            if (priv.config) |config| break :config config.get();
             const app = Application.default();
-            priv.config = app.getConfig();
-        }
+            const config = app.getConfig();
+            priv.config = config;
+            break :config config.get();
+        };
 
         // We initialize our windowing protocol to none because we can't
         // actually initialize this until we get realized.
@@ -302,17 +373,16 @@ pub const Window = extern struct {
         self.initActionMap();
 
         // Start states based on config.
-        if (priv.config) |config_obj| {
-            const config = config_obj.get();
-            if (config.maximize) self.as(gtk.Window).maximize();
-            if (config.fullscreen) self.as(gtk.Window).fullscreen();
+        if (config.maximize) self.as(gtk.Window).maximize();
+        if (config.fullscreen != .false) self.as(gtk.Window).fullscreen();
 
-            // If we have an explicit title set, we set that immediately
-            // so that any applications inspecting the window states see
-            // an immediate title set when the window appears, rather than
-            // waiting possibly a few event loop ticks for it to sync from
-            // the surface.
-            if (config.title) |v| self.as(gtk.Window).setTitle(v);
+        // If we have an explicit title set, we set that immediately
+        // so that any applications inspecting the window states see
+        // an immediate title set when the window appears, rather than
+        // waiting possibly a few event loop ticks for it to sync from
+        // the surface.
+        if (config.title) |title| {
+            self.as(gtk.Window).setTitle(title);
         }
 
         // We always sync our appearance at the end because loading our
@@ -336,6 +406,11 @@ pub const Window = extern struct {
             .init("close-tab", actionCloseTab, s_variant_type),
             .init("new-tab", actionNewTab, null),
             .init("new-window", actionNewWindow, null),
+            .init("prompt-surface-title", actionPromptSurfaceTitle, null),
+            .init("prompt-tab-title", actionPromptTabTitle, null),
+            .init("prompt-context-tab-title", actionPromptContextTabTitle, null),
+            .init("prompt-context-tab-color", actionPromptContextTabColor, null),
+            .init("prompt-window-title", actionPromptWindowTitle, null),
             .init("ring-bell", actionRingBell, null),
             .init("split-right", actionSplitRight, null),
             .init("split-left", actionSplitLeft, null),
@@ -361,19 +436,55 @@ pub const Window = extern struct {
     /// Create a new tab with the given parent. The tab will be inserted
     /// at the position dictated by the `window-new-tab-position` config.
     /// The new tab will be selected.
-    pub fn newTab(self: *Self, parent_: ?*CoreSurface) void {
-        _ = self.newTabPage(parent_);
+    pub fn newTab(self: *Self, parent_: ?*CoreSurface, overrides: Overrides) void {
+        _ = self.newTabPage(parent_, .tab, .{
+            .command = overrides.command,
+            .shell_integration = overrides.shell_integration,
+            .working_directory = overrides.working_directory,
+            .title = overrides.title,
+        });
     }
 
-    fn newTabPage(self: *Self, parent_: ?*CoreSurface) *adw.TabPage {
-        const priv = self.private();
+    pub fn newTabForWindow(self: *Self, parent_: ?*CoreSurface, overrides: Overrides) void {
+        _ = self.newTabPage(
+            parent_,
+            .window,
+            .{
+                .command = overrides.command,
+                .shell_integration = overrides.shell_integration,
+                .working_directory = overrides.working_directory,
+                .title = overrides.title,
+            },
+        );
+    }
+
+    fn newTabPage(
+        self: *Self,
+        parent_: ?*CoreSurface,
+        context: apprt.surface.NewSurfaceContext,
+        overrides: Overrides,
+    ) *adw.TabPage {
+        const priv: *Private = self.private();
         const tab_view = priv.tab_view;
 
         // Create our new tab object
-        const tab = gobject.ext.newInstance(Tab, .{
-            .config = priv.config,
-        });
-        if (parent_) |p| tab.setParent(p);
+        const tab = Tab.new(
+            priv.config,
+            .{
+                .command = overrides.command,
+                .shell_integration = overrides.shell_integration,
+                .working_directory = overrides.working_directory,
+                .title = overrides.title,
+            },
+        );
+
+        if (parent_) |p| {
+            // For a new window's first tab, inherit the parent's initial size hints.
+            if (context == .window) {
+                surfaceInit(p.rt_surface.gobj(), self);
+            }
+            tab.setParentWithContext(p, context);
+        }
 
         // Get the position that we should insert the new tab at.
         const config = if (priv.config) |v| v.get() else {
@@ -408,25 +519,6 @@ pub const Window = extern struct {
             page.as(gobject.Object),
             "tooltip",
             .{ .sync_create = true },
-        );
-
-        // Bind signals
-        const split_tree = tab.getSplitTree();
-        _ = SplitTree.signals.changed.connect(
-            split_tree,
-            *Self,
-            tabSplitTreeChanged,
-            self,
-            .{},
-        );
-
-        // Run an initial notification for the surface tree so we can setup
-        // initial state.
-        tabSplitTreeChanged(
-            split_tree,
-            null,
-            split_tree.getTree(),
-            self,
         );
 
         return page;
@@ -530,6 +622,29 @@ pub const Window = extern struct {
         return tab_view.reorderPage(page, desired_pos) != 0;
     }
 
+    pub fn moveTabToNewWindow(self: *Self, surface: *Surface) bool {
+        const tab_view = self.private().tab_view;
+        const tab = ext.getAncestor(
+            Tab,
+            surface.as(gtk.Widget),
+        ) orelse return false;
+        const page = tab_view.getPage(tab.as(gtk.Widget));
+
+        // Skip if this is the only tab in the existing window
+        if (tab_view.getNPages() <= 1) return false;
+
+        const app = Application.default();
+        const window = Window.new(app, .none);
+
+        tab_view.transferPage(
+            page,
+            window.private().tab_view,
+            0,
+        );
+        window.as(gtk.Window).present();
+        return true;
+    }
+
     pub fn toggleTabOverview(self: *Self) void {
         const priv = self.private();
         const tab_overview = priv.tab_overview;
@@ -594,6 +709,7 @@ pub const Window = extern struct {
         inline for (&.{
             "headerbar-visible",
             "tabs-autohide",
+            "tabs-inverted",
             "tabs-visible",
             "tabs-wide",
             "toolbar-style",
@@ -607,19 +723,11 @@ pub const Window = extern struct {
         // Remainder uses the config
         const config = if (priv.config) |v| v.get() else return;
 
-        // Only add a solid background if we're opaque.
+        // Only add a solid background if we're opaque, either through the
+        // window override action, or by the configured background opacity.
         self.toggleCssClass(
             "background",
-            config.@"background-opacity" >= 1,
-        );
-
-        // Apply class to color headerbar if window-theme is set to `ghostty` and
-        // GTK version is before 4.16. The conditional is because above 4.16
-        // we use GTK CSS color variables.
-        self.toggleCssClass(
-            "window-theme-ghostty",
-            !gtk_version.atLeast(4, 16, 0) and
-                config.@"window-theme" == .ghostty,
+            priv.background_opaque or config.@"background-opacity" >= 1,
         );
 
         // Move the tab bar to the proper location.
@@ -697,6 +805,19 @@ pub const Window = extern struct {
         var it = tree.iterator();
         while (it.next()) |entry| {
             const surface = entry.view;
+            // Before adding any new signal handlers, disconnect any that we may
+            // have added before. Otherwise we may get multiple handlers for the
+            // same signal.
+            _ = gobject.signalHandlersDisconnectMatched(
+                surface.as(gobject.Object),
+                .{ .data = true },
+                0,
+                0,
+                null,
+                null,
+                self,
+            );
+
             _ = Surface.signals.@"present-request".connect(
                 surface,
                 *Self,
@@ -771,6 +892,38 @@ pub const Window = extern struct {
         }
     }
 
+    /// Callback to handle this window becoming active or inactive.
+    /// Triggered by propIsActive with a timeout to debounce temporary
+    /// changes in active state.
+    fn handleActiveState(ud: ?*anyopaque) callconv(.c) c_int {
+        const self: *Self = @ptrCast(@alignCast(ud orelse return 0));
+        const priv = self.private();
+        priv.handle_active_state_source = null;
+
+        // Hide quick-terminal if set to autohide
+        if (self.isQuickTerminal()) {
+            if (self.getConfig()) |cfg| {
+                if (cfg.get().@"quick-terminal-autohide" and
+                    self.as(gtk.Window).isActive() == 0 and
+                    self.as(gtk.Widget).isVisible() == 1)
+                {
+                    self.toggleVisibility();
+                }
+            }
+        }
+
+        // Don't change urgency if we're not the active window.
+        if (self.as(gtk.Window).isActive() == 0) return 0;
+
+        self.winproto().setUrgent(false) catch |err| {
+            log.warn(
+                "winproto failed to reset urgency={}",
+                .{err},
+            );
+        };
+        return 0;
+    }
+
     //---------------------------------------------------------------
     // Properties
 
@@ -781,7 +934,7 @@ pub const Window = extern struct {
 
     /// Get the currently active surface. See the "active-surface" property.
     /// This does not ref the value.
-    fn getActiveSurface(self: *Self) ?*Surface {
+    pub fn getActiveSurface(self: *Self) ?*Surface {
         const tab = self.getSelectedTab() orelse return null;
         return tab.getActiveSurface();
     }
@@ -792,12 +945,72 @@ pub const Window = extern struct {
         return self.private().config;
     }
 
+    /// Get the tab view for this window.
+    pub fn getTabView(self: *Self) *adw.TabView {
+        return self.private().tab_view;
+    }
+
     /// Get the current window decoration value for this window.
     pub fn getWindowDecoration(self: *Self) configpkg.WindowDecoration {
         const priv = self.private();
         if (priv.window_decoration) |v| return v;
         if (priv.config) |v| return v.get().@"window-decoration";
         return .auto;
+    }
+
+    /// Resize the window so that the given surface is the given size, as
+    /// requested by the running program. See `apprt.action.ResizeWindow`.
+    /// This is only done if the surface is the only terminal in the window
+    /// and the compositor doesn't own the window size.
+    pub fn resizeSurface(
+        self: *Self,
+        surface: *Surface,
+        size: apprt.action.ResizeWindow,
+    ) bool {
+        if (self.isQuickTerminal() or
+            self.isMaximized() or
+            self.isFullscreen() or
+            self.isTiled()) return false;
+        if (self.getTabView().getNPages() != 1) return false;
+        const tree = ext.getAncestor(
+            SplitTree,
+            surface.as(gtk.Widget),
+        ) orelse return false;
+        if (tree.getIsSplit()) return false;
+
+        // The requested size is in the surface's content scale, which also
+        // includes the font DPI, so we compute the change in device pixels
+        // and then convert it to the window's logical pixels. Resizing the
+        // window by the change accounts for the headerbar and tab bar.
+        const scale = surface.getContentScale();
+        const current = surface.getSize();
+        const factor: f32 = @floatFromInt(self.as(gtk.Widget).getScaleFactor());
+        const dw = resizeDelta(size.width, scale.x, current.width, factor);
+        const dh = resizeDelta(size.height, scale.y, current.height, factor);
+
+        const widget = self.as(gtk.Widget);
+        self.private().resize_requested = true;
+        self.as(gtk.Window).setDefaultSize(
+            widget.getWidth() + dw,
+            widget.getHeight() + dh,
+        );
+        return true;
+    }
+
+    /// Returns the change in logical pixels from the current device pixel
+    /// size to the requested size, or zero if the requested size is zero.
+    fn resizeDelta(requested: u32, scale: f32, current: u32, factor: f32) c_int {
+        if (requested == 0) return 0;
+        const px = @as(f32, @floatFromInt(requested)) * scale;
+        return @intFromFloat(@round((px - @as(f32, @floatFromInt(current))) / factor));
+    }
+
+    /// Window-level handler for the `toggle_background_opacity` action;
+    /// toggles the window background opacity between transparent and opaque.
+    pub fn toggleBackgroundOpacity(self: *Self) void {
+        const priv = self.private();
+        priv.background_opaque = !priv.background_opaque;
+        self.syncAppearance();
     }
 
     /// Toggle the window decorations for this window.
@@ -865,6 +1078,12 @@ pub const Window = extern struct {
 
     fn isMaximized(self: *Window) bool {
         return self.as(gtk.Window).isMaximized() != 0;
+    }
+
+    fn isTiled(self: *Window) bool {
+        const surface = self.as(gtk.Native).getSurface() orelse return false;
+        const toplevel = gobject.ext.cast(gdk.Toplevel, surface) orelse return false;
+        return toplevel.getState().tiled;
     }
 
     fn getHeaderbarVisible(self: *Self) bool {
@@ -944,6 +1163,12 @@ pub const Window = extern struct {
         }
     }
 
+    fn getTabsInverted(self: *Self) bool {
+        const priv = self.private();
+        const config = if (priv.config) |v| v.get() else return false;
+        return config.@"gtk-tabs-inverted";
+    }
+
     fn getTabsWide(self: *Self) bool {
         const priv = self.private();
         const config = if (priv.config) |v| v.get() else return true;
@@ -982,38 +1207,42 @@ pub const Window = extern struct {
         self.syncAppearance();
     }
 
-    fn propGdkSurfaceHeight(
-        _: *gdk.Surface,
-        _: *gobject.ParamSpec,
-        self: *Self,
-    ) callconv(.c) void {
-        // X11 needs to fix blurring on resize, but winproto implementations
-        // could do anything.
-        self.private().winproto.resizeEvent() catch |err| {
-            log.warn(
-                "winproto resize event failed error={}",
-                .{err},
-            );
-        };
-    }
-
     fn propIsActive(
         _: *gtk.Window,
         _: *gobject.ParamSpec,
         self: *Self,
     ) callconv(.c) void {
-        // Don't change urgency if we're not the active window.
-        if (self.as(gtk.Window).isActive() == 0) return;
+        const priv = self.private();
 
-        self.winproto().setUrgent(false) catch |err| {
-            log.warn(
-                "winproto failed to reset urgency={}",
-                .{err},
+        // Use a timeout callback to wait for focus state to settle,
+        // because depending on the windowing backend the window might
+        // become inactive and immediately active again. This happens
+        // e.g. on Wayland when opening a context menu or a submenu
+        // inside a context menu.
+        if (priv.handle_active_state_source == null) {
+            priv.handle_active_state_source = glib.timeoutAddFull(
+                // Use priority of an idle callback instead of the higher
+                // default timeout priority. This allows us to use a shorter
+                // timeout duration.
+                glib.PRIORITY_DEFAULT_IDLE,
+                // 50ms was chosen to be conservative. From testing we know
+                // that, depending on the backend and system performance, a
+                // shorter timeout or just an idle callback can be enough for
+                // the focus to settle. On the other hand a delay of e.g. 10ms
+                // does not work reliably on some slow systems. The downside
+                // of a high value is that some operations in handleActiveState,
+                // e.g. hiding the quick-terminal, will be visibly delayed.
+                // However, 50ms should barely be noticeable. We can change
+                // this in the future if necessary.
+                50,
+                handleActiveState,
+                self,
+                null,
             );
-        };
+        }
     }
 
-    fn propGdkSurfaceWidth(
+    fn propGdkSurfaceDims(
         _: *gdk.Surface,
         _: *gobject.ParamSpec,
         self: *Self,
@@ -1026,6 +1255,45 @@ pub const Window = extern struct {
                 .{err},
             );
         };
+    }
+
+    fn toplevelComputeSize(
+        _: *gdk.Toplevel,
+        size: *gdk.ToplevelSize,
+        self: *Self,
+    ) callconv(.c) void {
+        // The compositor/quick terminal own the size in these states.
+        if (self.isMaximized() or
+            self.isFullscreen() or
+            self.isQuickTerminal()) return;
+
+        // Let GTK apply the default size set by a requested resize.
+        const priv = self.private();
+        if (priv.resize_requested) {
+            priv.resize_requested = false;
+            return;
+        }
+
+        // If there's no GdkSurface yet these dimensions will be zero size which
+        // will make the window start out as small as possible. These checks ensure
+        // we don't start with a 0, 0 window size.
+        const gdk_surface = self.as(gtk.Native).getSurface() orelse return;
+        const w = gdk_surface.getWidth();
+        const h = gdk_surface.getHeight();
+        if (w <= 0 or h <= 0) return;
+
+        // GTK clamps the requested size to the compositor-reported bounds, which
+        // go stale when the window moves to a larger monitor. Only re-assert the
+        // current size when it exceeds those bounds; otherwise let GTK's default
+        // sizing win so a freshly-mapped window isn't forced to a tiny size.
+        var bounds_w: c_int = undefined;
+        var bounds_h: c_int = undefined;
+        size.getBounds(&bounds_w, &bounds_h);
+
+        if (bounds_w <= 0 or bounds_h <= 0) return;
+        if (w <= bounds_w and h <= bounds_h) return;
+
+        size.setSize(w, h);
     }
 
     fn propFullscreened(
@@ -1049,9 +1317,6 @@ pub const Window = extern struct {
         _: *gobject.ParamSpec,
         self: *Self,
     ) callconv(.c) void {
-        // Debian 12 is stuck on GTK 4.8
-        if (!gtk_version.atLeast(4, 10, 0)) return;
-
         // We only care if we're activating. If we're activating then
         // we need to check the validity of our menu items.
         const active = button.getActive() != 0;
@@ -1108,6 +1373,57 @@ pub const Window = extern struct {
         });
     }
 
+    pub fn setTitleOverride(self: *Self, title: ?[]const u8) void {
+        const priv: *Private = self.private();
+
+        if (priv.title_override) |v| glib.free(@ptrCast(@constCast(v)));
+        priv.title_override = null;
+
+        if (title) |v| priv.title_override = glib.ext.dupeZ(u8, v);
+
+        self.as(gobject.Object).notifyByPspec(properties.@"title-override".impl.param_spec);
+    }
+
+    fn titleDialogSet(_: *TitleDialog, title_: [*:0]const u8, self: *Self) callconv(.c) void {
+        const title = std.mem.span(title_);
+        self.setTitleOverride(if (title.len == 0) null else title);
+    }
+
+    pub fn promptWindowTitle(self: *Self) void {
+        const priv: *Private = self.private();
+
+        var value = std.mem.zeroes(gobject.Value);
+        _ = value.init(gobject.ext.types.string);
+        defer value.unset();
+
+        self.as(gobject.Object).getProperty("title", &value);
+
+        const title_: ?[*:0]const u8 = value.getString();
+        const title: ?[:0]const u8 = if (title_) |v| std.mem.span(v) else null;
+
+        const dialog = TitleDialog.new(.window, priv.title_override orelse title);
+        _ = TitleDialog.signals.set.connect(
+            dialog,
+            *Self,
+            titleDialogSet,
+            self,
+            .{},
+        );
+
+        dialog.present(self.as(gtk.Widget));
+    }
+
+    fn closureTitle(
+        _: *Self,
+        _: ?*Config,
+        title_: ?[*:0]const u8,
+        title_override_: ?[*:0]const u8,
+    ) callconv(.c) ?[*:0]const u8 {
+        if (title_override_) |v| return glib.ext.dupeZ(u8, std.mem.span(v));
+        if (title_) |v| return glib.ext.dupeZ(u8, std.mem.span(v));
+        return glib.ext.dupeZ(u8, "Ghostty");
+    }
+
     fn closureSubtitle(
         _: *Self,
         config_: ?*Config,
@@ -1129,7 +1445,14 @@ pub const Window = extern struct {
     fn dispose(self: *Self) callconv(.c) void {
         const priv = self.private();
 
-        priv.command_palette.set(null);
+        if (priv.handle_active_state_source) |v| {
+            if (glib.Source.remove(v) == 0) {
+                log.warn("unable to remove handle active state source", .{});
+            }
+            priv.handle_active_state_source = null;
+        }
+
+        priv.command_palette.deinit();
 
         if (priv.config) |v| {
             v.unref();
@@ -1152,7 +1475,8 @@ pub const Window = extern struct {
     fn finalize(self: *Self) callconv(.c) void {
         const priv = self.private();
         priv.tab_bindings.unref();
-        priv.winproto.deinit(Application.default().allocator());
+        priv.winproto.deinit();
+        if (priv.title_override) |v| glib.free(@ptrCast(@constCast(v)));
 
         gobject.Object.virtual_methods.finalize.call(
             Class.parent,
@@ -1184,22 +1508,54 @@ pub const Window = extern struct {
             _ = gobject.Object.signals.notify.connect(
                 gdk_surface,
                 *Self,
-                propGdkSurfaceWidth,
+                propGdkSurfaceDims,
                 self,
                 .{ .detail = "width" },
             );
             _ = gobject.Object.signals.notify.connect(
                 gdk_surface,
                 *Self,
-                propGdkSurfaceHeight,
+                propGdkSurfaceDims,
                 self,
                 .{ .detail = "height" },
             );
+            // Connect after GTK's compute-size handler so our size wins.
+            if (gobject.ext.cast(gdk.Toplevel, gdk_surface)) |toplevel| {
+                _ = gdk.Toplevel.signals.compute_size.connect(
+                    toplevel,
+                    *Self,
+                    toplevelComputeSize,
+                    self,
+                    .{ .after = true },
+                );
+            }
         }
+
+        // Notify every displayed surface when the compositor changes the
+        // Wayland xdg_toplevel suspended state.
+        _ = gobject.Object.signals.notify.connect(
+            self.as(gtk.Window),
+            *Self,
+            propSuspended,
+            self,
+            .{ .detail = "suspended" },
+        );
 
         // When we are realized we always setup our appearance since this
         // calls some winproto functions.
         self.syncAppearance();
+    }
+
+    fn propSuspended(
+        _: *gtk.Window,
+        _: *gobject.ParamSpec,
+        self: *Self,
+    ) callconv(.c) void {
+        const tab = self.getSelectedTab() orelse return;
+        const tree = tab.getSurfaceTree() orelse return;
+
+        var it = tree.iterator();
+        while (it.next()) |entry| entry.view.updateOcclusion();
     }
 
     fn btnNewTab(_: *adw.SplitButton, self: *Self) callconv(.c) void {
@@ -1210,7 +1566,7 @@ pub const Window = extern struct {
         _: *adw.TabOverview,
         self: *Self,
     ) callconv(.c) *adw.TabPage {
-        return self.newTabPage(if (self.getActiveSurface()) |v| v.core() else null);
+        return self.newTabPage(if (self.getActiveSurface()) |v| v.core() else null, .tab, .none);
     }
 
     fn tabOverviewOpen(
@@ -1293,18 +1649,49 @@ pub const Window = extern struct {
         self.as(gtk.Window).destroy();
     }
 
+    /// Finish closing a tab page, honoring the `window-close-tab-focus`
+    /// config. AdwTabView selects the following page when the selected
+    /// page closes, which is the right neighbor in left-to-right layouts
+    /// and the left neighbor in right-to-left layouts where the tab bar
+    /// is mirrored. When the configured direction points the other way,
+    /// select the preceding page first.
+    fn finishCloseTab(self: *Self, page: *adw.TabPage) void {
+        const priv = self.private();
+        const tab_view = priv.tab_view;
+
+        select_preceding: {
+            const config = if (priv.config) |v| v.get() else break :select_preceding;
+            const rtl = self.as(gtk.Widget).getDirection() == .rtl;
+            const preceding_is_left = !rtl;
+            const want_left = config.@"window-close-tab-focus" == .left;
+            if (want_left != preceding_is_left) break :select_preceding;
+
+            // Only reroute focus when we're closing the selected page.
+            const selected = tab_view.getSelectedPage() orelse break :select_preceding;
+            if (selected != page) break :select_preceding;
+
+            // The first page has no preceding page; fall back to default.
+            const pos = tab_view.getPagePosition(page);
+            if (pos <= 0) break :select_preceding;
+
+            tab_view.setSelectedPage(tab_view.getNthPage(pos - 1));
+        }
+
+        tab_view.closePageFinish(page, @intFromBool(true));
+    }
+
     fn closeConfirmationCloseTab(
         _: *CloseConfirmationDialog,
         page: *adw.TabPage,
     ) callconv(.c) void {
-        const tab_view = ext.getAncestor(
-            adw.TabView,
+        const window = ext.getAncestor(
+            Self,
             page.getChild().as(gtk.Widget),
         ) orelse {
             log.warn("close confirmation called for non-existent page", .{});
             return;
         };
-        tab_view.closePageFinish(page, @intFromBool(true));
+        window.finishCloseTab(page);
     }
 
     fn closeConfirmationCancelTab(
@@ -1326,7 +1713,6 @@ pub const Window = extern struct {
         page: *adw.TabPage,
         self: *Self,
     ) callconv(.c) c_int {
-        const priv = self.private();
         const child = page.getChild();
         const tab = gobject.ext.cast(Tab, child) orelse
             return @intFromBool(false);
@@ -1334,7 +1720,7 @@ pub const Window = extern struct {
         // If the tab says it doesn't need confirmation then we go ahead
         // and close immediately.
         if (!tab.getNeedsConfirmQuit()) {
-            priv.tab_view.closePageFinish(page, @intFromBool(true));
+            self.finishCloseTab(page);
             return @intFromBool(true);
         }
 
@@ -1425,6 +1811,19 @@ pub const Window = extern struct {
         if (tab.getSurfaceTree()) |tree| {
             self.connectSurfaceHandlers(tree);
         }
+
+        // Keep our surface handlers in sync as the tree changes. This is
+        // connected here rather than when the tab is created so that tabs
+        // moved between windows notify the window that they are in.
+        _ = SplitTree.signals.changed.connect(
+            tab.getSplitTree(),
+            *Self,
+            tabSplitTreeChanged,
+            self,
+            .{},
+        );
+
+        tab.syncColorIndicator();
     }
 
     fn tabViewPageDetached(
@@ -1438,6 +1837,16 @@ pub const Window = extern struct {
         const tab = gobject.ext.cast(Tab, child) orelse return;
         _ = gobject.signalHandlersDisconnectMatched(
             tab.as(gobject.Object),
+            .{ .data = true },
+            0,
+            0,
+            null,
+            null,
+            self,
+        );
+
+        _ = gobject.signalHandlersDisconnectMatched(
+            tab.getSplitTree().as(gobject.Object),
             .{ .data = true },
             0,
             0,
@@ -1489,14 +1898,29 @@ pub const Window = extern struct {
         const priv = self.private();
         if (priv.tab_view.getNPages() == 0) {
             // If we have no pages left then we want to close window.
+
+            // If the tab overview is open, then we don't close the window
+            // because its a rather abrupt experience. This also fixes an
+            // issue where dragging out the last tab in the tab overview
+            // won't cause Ghostty to exit.
+            if (priv.tab_overview.getOpen() != 0) return;
+
             self.as(gtk.Window).close();
         }
+    }
+    fn setupTabMenu(
+        _: *adw.TabView,
+        page: ?*adw.TabPage,
+        self: *Self,
+    ) callconv(.c) void {
+        self.private().context_menu_page = page;
     }
 
     fn surfaceClipboardWrite(
         _: *Surface,
         clipboard_type: apprt.Clipboard,
-        text: [*:0]const u8,
+        _: [*:0]const u8,
+        cleared: bool,
         self: *Self,
     ) callconv(.c) void {
         // We only toast for the standard clipboard.
@@ -1510,7 +1934,7 @@ pub const Window = extern struct {
             return;
         }
 
-        if (text[0] != 0)
+        if (!cleared)
             self.addToast(i18n._("Copied to clipboard"))
         else
             self.addToast(i18n._("Cleared clipboard"));
@@ -1565,6 +1989,9 @@ pub const Window = extern struct {
 
         // Grab focus
         surface.grabFocus();
+
+        // Bring the window to the front.
+        self.as(gtk.Window).present();
     }
 
     fn surfaceToggleFullscreen(
@@ -1644,39 +2071,22 @@ pub const Window = extern struct {
         const icon = "com.mitchellh.ghostty";
         const website = "https://ghostty.org";
 
-        if (adw_version.supportsDialogs()) {
-            adw.showAboutDialog(
-                self.as(gtk.Widget),
-                "application-name",
-                name,
-                "developer-name",
-                i18n._("Ghostty Developers"),
-                "application-icon",
-                icon,
-                "version",
-                build_config.version_string.ptr,
-                "issue-url",
-                "https://github.com/ghostty-org/ghostty/issues",
-                "website",
-                website,
-                @as(?*anyopaque, null),
-            );
-        } else {
-            gtk.showAboutDialog(
-                self.as(gtk.Window),
-                "program-name",
-                name,
-                "logo-icon-name",
-                icon,
-                "title",
-                i18n._("About Ghostty"),
-                "version",
-                build_config.version_string.ptr,
-                "website",
-                website,
-                @as(?*anyopaque, null),
-            );
-        }
+        adw.showAboutDialog(
+            self.as(gtk.Widget),
+            "application-name",
+            name,
+            "developer-name",
+            i18n._("Ghostty Developers"),
+            "application-icon",
+            icon,
+            "version",
+            build_config.version_string.ptr,
+            "issue-url",
+            "https://github.com/ghostty-org/ghostty/issues",
+            "website",
+            website,
+            @as(?*anyopaque, null),
+        );
     }
 
     fn actionClose(
@@ -1732,6 +2142,58 @@ pub const Window = extern struct {
         self.performBindingAction(.new_tab);
     }
 
+    fn actionPromptContextTabTitle(
+        _: *gio.SimpleAction,
+        _: ?*glib.Variant,
+        self: *Self,
+    ) callconv(.c) void {
+        const priv = self.private();
+        const page = priv.context_menu_page orelse return;
+        const child = page.getChild();
+        const tab = gobject.ext.cast(Tab, child) orelse return;
+        tab.promptTabTitle();
+    }
+
+    fn actionPromptContextTabColor(
+        _: *gio.SimpleAction,
+        _: ?*glib.Variant,
+        self: *Self,
+    ) callconv(.c) void {
+        const page = self.private().context_menu_page orelse return;
+        const tab = gobject.ext.cast(Tab, page.getChild()) orelse return;
+        self.promptTabColor(tab);
+    }
+
+    /// Adwaita menus omit GMenu icons; use a dialog of swatch buttons instead.
+    fn promptTabColor(_: *Self, tab: *Tab) void {
+        const dialog = TabColorDialog.new(tab);
+        dialog.present(tab.as(gtk.Widget));
+    }
+
+    fn actionPromptSurfaceTitle(
+        _: *gio.SimpleAction,
+        _: ?*glib.Variant,
+        self: *Window,
+    ) callconv(.c) void {
+        self.performBindingAction(.prompt_surface_title);
+    }
+
+    fn actionPromptTabTitle(
+        _: *gio.SimpleAction,
+        _: ?*glib.Variant,
+        self: *Window,
+    ) callconv(.c) void {
+        self.performBindingAction(.prompt_tab_title);
+    }
+
+    fn actionPromptWindowTitle(
+        _: *gio.SimpleAction,
+        _: ?*glib.Variant,
+        self: *Window,
+    ) callconv(.c) void {
+        self.performBindingAction(.prompt_window_title);
+    }
+
     fn actionSplitRight(
         _: *gio.SimpleAction,
         _: ?*glib.Variant,
@@ -1769,7 +2231,7 @@ pub const Window = extern struct {
         _: ?*glib.Variant,
         self: *Window,
     ) callconv(.c) void {
-        self.performBindingAction(.copy_to_clipboard);
+        self.performBindingAction(.{ .copy_to_clipboard = .mixed });
     }
 
     fn actionPaste(
@@ -1918,11 +2380,12 @@ pub const Window = extern struct {
             gobject.ext.ensureType(SplitTree);
             gobject.ext.ensureType(Surface);
             gobject.ext.ensureType(Tab);
+            gobject.ext.ensureType(TabColorDialog);
             gtk.Widget.Class.setTemplateFromResource(
                 class.as(gtk.Widget.Class),
                 comptime gresource.blueprint(.{
                     .major = 1,
-                    .minor = 5,
+                    .minor = 4,
                     .name = "window",
                 }),
             );
@@ -1935,10 +2398,12 @@ pub const Window = extern struct {
                 properties.@"headerbar-visible".impl,
                 properties.@"quick-terminal".impl,
                 properties.@"tabs-autohide".impl,
+                properties.@"tabs-inverted".impl,
                 properties.@"tabs-visible".impl,
                 properties.@"tabs-wide".impl,
                 properties.@"toolbar-style".impl,
                 properties.@"titlebar-style".impl,
+                properties.@"title-override".impl,
             });
 
             // Bindings
@@ -1957,6 +2422,7 @@ pub const Window = extern struct {
             class.bindTemplateCallback("close_page", &tabViewClosePage);
             class.bindTemplateCallback("page_attached", &tabViewPageAttached);
             class.bindTemplateCallback("page_detached", &tabViewPageDetached);
+            class.bindTemplateCallback("setup_tab_menu", &setupTabMenu);
             class.bindTemplateCallback("tab_create_window", &tabViewCreateWindow);
             class.bindTemplateCallback("notify_n_pages", &tabViewNPages);
             class.bindTemplateCallback("notify_selected_page", &tabViewSelectedPage);
@@ -1968,6 +2434,7 @@ pub const Window = extern struct {
             class.bindTemplateCallback("notify_quick_terminal", &propQuickTerminal);
             class.bindTemplateCallback("notify_scale_factor", &propScaleFactor);
             class.bindTemplateCallback("titlebar_style_is_tabs", &closureTitlebarStyleIsTab);
+            class.bindTemplateCallback("computed_title", &closureTitle);
             class.bindTemplateCallback("computed_subtitle", &closureSubtitle);
 
             // Virtual methods

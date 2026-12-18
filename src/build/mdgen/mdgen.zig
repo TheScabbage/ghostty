@@ -5,7 +5,7 @@ const Config = @import("../../config/Config.zig");
 const Action = @import("../../cli/ghostty.zig").Action;
 const KeybindAction = @import("../../input/Binding.zig").Action;
 
-pub fn substitute(alloc: std.mem.Allocator, input: []const u8, writer: anytype) !void {
+pub fn substitute(alloc: std.mem.Allocator, input: []const u8, writer: *std.Io.Writer) !void {
     const output = try alloc.alloc(u8, std.mem.replacementSize(
         u8,
         input,
@@ -18,7 +18,7 @@ pub fn substitute(alloc: std.mem.Allocator, input: []const u8, writer: anytype) 
     try writer.writeAll(output);
 }
 
-pub fn genConfig(writer: anytype, cli: bool) !void {
+pub fn genConfig(writer: *std.Io.Writer, cli: bool) !void {
     try writer.writeAll(
         \\
         \\# CONFIGURATION OPTIONS
@@ -27,15 +27,15 @@ pub fn genConfig(writer: anytype, cli: bool) !void {
     );
 
     @setEvalBranchQuota(5000);
-    inline for (@typeInfo(Config).@"struct".fields) |field| {
-        if (field.name[0] == '_') continue;
+    inline for (@typeInfo(Config).@"struct".field_names) |field| {
+        if (field[0] == '_') continue;
 
         try writer.writeAll("**`");
         if (cli) try writer.writeAll("--");
-        try writer.writeAll(field.name);
+        try writer.writeAll(field);
         try writer.writeAll("`**\n\n");
-        if (@hasDecl(help_strings.Config, field.name)) {
-            var iter = std.mem.splitScalar(u8, @field(help_strings.Config, field.name), '\n');
+        if (@hasDecl(help_strings.Config, field)) {
+            var iter = std.mem.splitScalar(u8, @field(help_strings.Config, field), '\n');
             var first = true;
             while (iter.next()) |s| {
                 try writer.writeAll(if (first) ":   " else "    ");
@@ -48,7 +48,7 @@ pub fn genConfig(writer: anytype, cli: bool) !void {
     }
 }
 
-pub fn genActions(writer: anytype) !void {
+pub fn genActions(writer: *std.Io.Writer) !void {
     try writer.writeAll(
         \\
         \\# COMMAND LINE ACTIONS
@@ -56,21 +56,21 @@ pub fn genActions(writer: anytype) !void {
         \\
     );
 
-    inline for (@typeInfo(Action).@"enum".fields) |field| {
-        const action = std.meta.stringToEnum(Action, field.name).?;
+    inline for (@typeInfo(Action).@"enum".field_names) |field| {
+        const action = std.meta.stringToEnum(Action, field).?;
 
         switch (action) {
             .help => try writer.writeAll("**`--help`**\n\n"),
             .version => try writer.writeAll("**`--version`**\n\n"),
             else => {
                 try writer.writeAll("**`+");
-                try writer.writeAll(field.name);
+                try writer.writeAll(field);
                 try writer.writeAll("`**\n\n");
             },
         }
 
-        if (@hasDecl(help_strings.Action, field.name)) {
-            var iter = std.mem.splitScalar(u8, @field(help_strings.Action, field.name), '\n');
+        if (@hasDecl(help_strings.Action, field)) {
+            var iter = std.mem.splitScalar(u8, @field(help_strings.Action, field), '\n');
             var first = true;
             while (iter.next()) |s| {
                 try writer.writeAll(if (first) ":   " else "    ");
@@ -83,7 +83,7 @@ pub fn genActions(writer: anytype) !void {
     }
 }
 
-pub fn genKeybindActions(writer: anytype) !void {
+pub fn genKeybindActions(writer: *std.Io.Writer) !void {
     try writer.writeAll(
         \\
         \\# KEYBIND ACTIONS
@@ -95,15 +95,15 @@ pub fn genKeybindActions(writer: anytype) !void {
     std.debug.assert(info == .@"union");
 
     @setEvalBranchQuota(5000);
-    inline for (info.@"union".fields) |field| {
-        if (field.name[0] == '_') continue;
+    inline for (info.@"union".field_names) |field| {
+        if (field[0] == '_') continue;
 
         try writer.writeAll("**`");
-        try writer.writeAll(field.name);
+        try writer.writeAll(field);
         try writer.writeAll("`**\n\n");
 
-        if (@hasDecl(help_strings.KeybindAction, field.name)) {
-            var iter = std.mem.splitScalar(u8, @field(help_strings.KeybindAction, field.name), '\n');
+        if (@hasDecl(help_strings.KeybindAction, field)) {
+            var iter = std.mem.splitScalar(u8, @field(help_strings.KeybindAction, field), '\n');
             var first = true;
             while (iter.next()) |s| {
                 try writer.writeAll(if (first) ":   " else "    ");

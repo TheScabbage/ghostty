@@ -21,9 +21,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
-
-const z2d = @import("z2d");
+const assert = @import("../../../quirks.zig").inlineAssert;
 
 const common = @import("common.zig");
 const Thickness = common.Thickness;
@@ -1397,7 +1395,7 @@ pub fn circle(
     var ctx = canvas.getContext();
     defer ctx.deinit();
     ctx.setSource(.{ .opaque_pattern = .{
-        .pixel = .{ .alpha8 = .{ .a = @intFromEnum(Shade.on) } },
+        .pixel = .{ .alpha8 = .{ .a = @backingInt(Shade.on) } },
     } });
     ctx.setLineWidth(
         @floatFromInt(Thickness.light.height(metrics.box_thickness)),

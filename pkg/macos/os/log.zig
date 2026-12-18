@@ -21,7 +21,7 @@ pub const Log = opaque {
     pub fn typeEnabled(self: *Log, typ: LogType) bool {
         return c.os_log_type_enabled(
             @ptrCast(self),
-            @intFromEnum(typ),
+            @backingInt(typ),
         );
     }
 
@@ -32,10 +32,10 @@ pub const Log = opaque {
         comptime format: []const u8,
         args: anytype,
     ) void {
-        const str = nosuspend std.fmt.allocPrintZ(
-            alloc,
+        const str = nosuspend alloc.printSentinel(
             format,
             args,
+            0,
         ) catch return;
         defer alloc.free(str);
         zig_os_log_with_type(self, typ, str.ptr);

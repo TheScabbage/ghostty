@@ -3,10 +3,11 @@ const builtin = @import("builtin");
 const args = @import("args.zig");
 const Action = @import("ghostty.zig").Action;
 const Allocator = std.mem.Allocator;
-const help_strings = @import("help_strings");
+const global = @import("../global.zig");
 const vaxis = @import("vaxis");
+const wuffs = @import("wuffs");
 
-const framedata = @import("framedata");
+const framedata = @import("framedata").compressed;
 
 const vxfw = vaxis.vxfw;
 
@@ -174,8 +175,11 @@ const Boo = struct {
 
 /// The `boo` command is used to display the animation from the Ghostty website in the terminal
 pub fn run(gpa: Allocator) !u8 {
+    var env_map = try global.environMap();
+    defer env_map.deinit();
+
     // Disable on non-desktop systems.
-    switch (builtin.os.tag) {
+    switch (builtin.target.os.tag) {
         .windows, .macos, .linux, .freebsd => {},
         else => return 1,
     }
@@ -184,7 +188,7 @@ pub fn run(gpa: Allocator) !u8 {
     defer opts.deinit();
 
     {
-        var iter = try args.argsIterator(gpa);
+        var iter = try args.argsIterator(gpa, global.args());
         defer iter.deinit();
         try args.parse(Options, gpa, &opts, &iter);
     }
@@ -195,7 +199,7 @@ pub fn run(gpa: Allocator) !u8 {
         gpa.free(decompressed_data);
     }
 
-    var app = try vxfw.App.init(gpa);
+    var app = try vxfw.App.init(global.io(), gpa, &env_map, &.{});
     defer app.deinit();
 
     var boo: Boo = undefined;
@@ -218,17 +222,30 @@ var frames: []const []const u8 = undefined;
 
 /// Decompress the frames into a slice of individual frames
 fn decompressFrames(gpa: Allocator) !void {
-    var fbs = std.io.fixedBufferStream(framedata.compressed);
-    var list = std.ArrayList(u8).init(gpa);
+    // The frames are a zlib stream (see src/build/framegen). They inflate
+    // to under 2 MiB, so the limit only guards against a bad build.
+    decompressed_data = try wuffs.zlib.decode(
+        gpa,
+        framedata,
+        16 * 1024 * 1024,
+        null,
+    );
 
-    try std.compress.flate.decompress(fbs.reader(), list.writer());
-    decompressed_data = try list.toOwnedSlice();
-
-    var frame_list = try std.ArrayList([]const u8).initCapacity(gpa, 235);
+    var frame_list: std.ArrayList([]const u8) = try .initCapacity(gpa, 235);
 
     var frame_iter = std.mem.splitScalar(u8, decompressed_data, '\x01');
     while (frame_iter.next()) |frame| {
-        try frame_list.append(frame);
+        try frame_list.append(gpa, frame);
     }
-    frames = try frame_list.toOwnedSlice();
+    frames = try frame_list.toOwnedSlice(gpa);
+}
+
+test "boo frames decompress" {
+    const testing = std.testing;
+    try decompressFrames(testing.allocator);
+    defer {
+        testing.allocator.free(frames);
+        testing.allocator.free(decompressed_data);
+    }
+    try testing.expectEqual(@as(usize, 235), frames.len);
 }

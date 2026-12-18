@@ -5,8 +5,6 @@ const Self = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
-const builtin = @import("builtin");
 const objc = @import("objc");
 const macos = @import("macos");
 const graphics = macos.graphics;
@@ -73,7 +71,7 @@ pub fn init(opts: Options) !Self {
     // Set our properties
     desc.setProperty("width", @as(c_ulong, @intCast(opts.width)));
     desc.setProperty("height", @as(c_ulong, @intCast(opts.height)));
-    desc.setProperty("pixelFormat", @intFromEnum(opts.pixel_format));
+    desc.setProperty("pixelFormat", @backingInt(opts.pixel_format));
     desc.setProperty("usage", mtl.MTLTextureUsage{ .render_target = true });
     desc.setProperty(
         "resourceOptions",

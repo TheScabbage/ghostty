@@ -3,8 +3,6 @@ const Self = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
-const builtin = @import("builtin");
 const objc = @import("objc");
 
 const mtl = @import("api.zig");
@@ -12,8 +10,6 @@ const Pipeline = @import("Pipeline.zig");
 const Sampler = @import("Sampler.zig");
 const Texture = @import("Texture.zig");
 const Target = @import("Target.zig");
-const Metal = @import("../Metal.zig");
-const Buffer = @import("buffer.zig").Buffer;
 
 const log = std.log.scoped(.metal);
 
@@ -84,7 +80,7 @@ pub fn begin(
 
             attachment.setProperty(
                 "loadAction",
-                @intFromEnum(@as(
+                @backingInt(@as(
                     mtl.MTLLoadAction,
                     if (at.clear_color != null)
                         .clear
@@ -94,7 +90,7 @@ pub fn begin(
             );
             attachment.setProperty(
                 "storeAction",
-                @intFromEnum(mtl.MTLStoreAction.store),
+                @backingInt(mtl.MTLStoreAction.store),
             );
             attachment.setProperty("texture", switch (at.target) {
                 .texture => |t| t.texture.value,
@@ -218,7 +214,7 @@ pub fn step(self: *const Self, s: Step) void {
         void,
         objc.sel("drawPrimitives:vertexStart:vertexCount:instanceCount:"),
         .{
-            @intFromEnum(s.draw.type),
+            @backingInt(s.draw.type),
             @as(c_ulong, 0),
             @as(c_ulong, s.draw.vertex_count),
             @as(c_ulong, s.draw.instance_count),

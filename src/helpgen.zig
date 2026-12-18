@@ -7,24 +7,29 @@ const Config = @import("config/Config.zig");
 const Action = @import("cli/ghostty.zig").Action;
 const KeybindAction = @import("input/Binding.zig").Action;
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    const alloc = gpa.allocator();
-
-    const stdout = std.io.getStdOut().writer();
-    try stdout.writeAll(
+pub fn main(init: std.process.Init) !void {
+    var buf: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &buf);
+    const writer = &stdout.interface;
+    try writer.writeAll(
         \\// THIS FILE IS AUTO GENERATED
         \\
         \\
     );
 
-    try genConfig(alloc, stdout);
-    try genActions(alloc, stdout);
-    try genKeybindActions(alloc, stdout);
+    const alloc = init.arena.allocator();
+    try genConfig(alloc, writer);
+    try genActions(alloc, writer);
+    try genKeybindActions(alloc, writer);
+    try stdout.end();
 }
 
-fn genConfig(alloc: std.mem.Allocator, writer: anytype) !void {
-    var ast = try std.zig.Ast.parse(alloc, @embedFile("config/Config.zig"), .zig);
+fn genConfig(alloc: std.mem.Allocator, writer: *std.Io.Writer) !void {
+    var ast = try std.zig.Ast.parse(
+        alloc,
+        @embedFile("config/Config.zig"),
+        .{ .mode = .zig },
+    );
     defer ast.deinit(alloc);
 
     try writer.writeAll(
@@ -34,9 +39,9 @@ fn genConfig(alloc: std.mem.Allocator, writer: anytype) !void {
         \\
     );
 
-    inline for (@typeInfo(Config).@"struct".fields) |field| {
-        if (field.name[0] == '_') continue;
-        try genConfigField(alloc, writer, ast, field.name);
+    inline for (@typeInfo(Config).@"struct".field_names) |name| {
+        if (name[0] == '_') continue;
+        try genConfigField(alloc, writer, ast, name);
     }
 
     try writer.writeAll("};\n");
@@ -44,7 +49,7 @@ fn genConfig(alloc: std.mem.Allocator, writer: anytype) !void {
 
 fn genConfigField(
     alloc: std.mem.Allocator,
-    writer: anytype,
+    writer: *std.Io.Writer,
     ast: std.zig.Ast,
     comptime field: []const u8,
 ) !void {
@@ -69,7 +74,7 @@ fn genConfigField(
     }
 }
 
-fn genActions(alloc: std.mem.Allocator, writer: anytype) !void {
+fn genActions(alloc: std.mem.Allocator, writer: *std.Io.Writer) !void {
     try writer.writeAll(
         \\
         \\/// Actions help
@@ -78,13 +83,17 @@ fn genActions(alloc: std.mem.Allocator, writer: anytype) !void {
         \\
     );
 
-    inline for (@typeInfo(Action).@"enum".fields) |field| {
+    inline for (@typeInfo(Action).@"enum".field_names) |field| {
         const action_file = comptime action_file: {
-            const action = @field(Action, field.name);
+            const action = @field(Action, field);
             break :action_file action.file();
         };
 
-        var ast = try std.zig.Ast.parse(alloc, @embedFile(action_file), .zig);
+        var ast = try std.zig.Ast.parse(
+            alloc,
+            @embedFile(action_file),
+            .{ .mode = .zig },
+        );
         defer ast.deinit(alloc);
         const tokens: []std.zig.Token.Tag = ast.tokens.items(.tag);
 
@@ -97,14 +106,14 @@ fn genActions(alloc: std.mem.Allocator, writer: anytype) !void {
             if (tokens[i - 2] != .doc_comment) {
                 std.debug.print(
                     "doc comment must be present on run function of the {s} action!",
-                    .{field.name},
+                    .{field},
                 );
                 std.process.exit(1);
             }
 
             const comment = try extractDocComments(alloc, ast, @intCast(i - 2), tokens);
             try writer.writeAll("pub const @\"");
-            try writer.writeAll(field.name);
+            try writer.writeAll(field);
             try writer.writeAll("\" = \n");
             try writer.writeAll(comment);
             try writer.writeAll("\n\n");
@@ -115,8 +124,12 @@ fn genActions(alloc: std.mem.Allocator, writer: anytype) !void {
     try writer.writeAll("};\n");
 }
 
-fn genKeybindActions(alloc: std.mem.Allocator, writer: anytype) !void {
-    var ast = try std.zig.Ast.parse(alloc, @embedFile("input/Binding.zig"), .zig);
+fn genKeybindActions(alloc: std.mem.Allocator, writer: *std.Io.Writer) !void {
+    var ast = try std.zig.Ast.parse(
+        alloc,
+        @embedFile("input/Binding.zig"),
+        .{ .mode = .zig },
+    );
     defer ast.deinit(alloc);
 
     try writer.writeAll(
@@ -126,9 +139,9 @@ fn genKeybindActions(alloc: std.mem.Allocator, writer: anytype) !void {
         \\
     );
 
-    inline for (@typeInfo(KeybindAction).@"union".fields) |field| {
-        if (field.name[0] == '_') continue;
-        try genConfigField(alloc, writer, ast, field.name);
+    inline for (@typeInfo(KeybindAction).@"union".field_names) |field| {
+        if (field[0] == '_') continue;
+        try genConfigField(alloc, writer, ast, field);
     }
 
     try writer.writeAll("};\n");
@@ -149,24 +162,24 @@ fn extractDocComments(
     } else unreachable;
 
     // Go through and build up the lines.
-    var lines = std.ArrayList([]const u8).init(alloc);
-    defer lines.deinit();
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(alloc);
     for (start_idx..index + 1) |i| {
         const token = tokens[i];
         if (token != .doc_comment) break;
-        try lines.append(ast.tokenSlice(@intCast(i))[3..]);
+        try lines.append(alloc, ast.tokenSlice(@intCast(i))[3..]);
     }
 
     // Convert the lines to a multiline string.
-    var buffer = std.ArrayList(u8).init(alloc);
-    const writer = buffer.writer();
+    var buffer: std.Io.Writer.Allocating = .init(alloc);
+    defer buffer.deinit();
     const prefix = findCommonPrefix(lines);
     for (lines.items) |line| {
-        try writer.writeAll("    \\\\");
-        try writer.writeAll(line[@min(prefix, line.len)..]);
-        try writer.writeAll("\n");
+        try buffer.writer.writeAll("    \\\\");
+        try buffer.writer.writeAll(line[@min(prefix, line.len)..]);
+        try buffer.writer.writeAll("\n");
     }
-    try writer.writeAll(";\n");
+    try buffer.writer.writeAll(";\n");
 
     return buffer.toOwnedSlice();
 }

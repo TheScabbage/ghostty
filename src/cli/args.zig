@@ -1,12 +1,13 @@
 const std = @import("std");
 const mem = std.mem;
-const assert = std.debug.assert;
+const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const diags = @import("diagnostics.zig");
 const internal_os = @import("../os/main.zig");
 const Diagnostic = diags.Diagnostic;
 const DiagnosticList = diags.DiagnosticList;
+const CommaSplitter = @import("CommaSplitter.zig");
 
 const log = std.log.scoped(.cli);
 
@@ -113,7 +114,7 @@ pub fn parse(
 
             // Add our diagnostic
             try dst._diagnostics.append(arena_alloc, .{
-                .key = try arena_alloc.dupeZ(u8, arg),
+                .key = try arena_alloc.dupeSentinel(u8, arg, 0),
                 .message = "invalid field",
                 .location = try diags.Location.fromIter(iter, arena_alloc),
             });
@@ -132,14 +133,26 @@ pub fn parse(
             break :value null;
         };
 
-        parseIntoField(T, arena_alloc, dst, key, value) catch |err| err: {
+        parseIntoField(T, arena_alloc, dst, key, value) catch |parse_err| err: {
+            // Include compatibility errors and keep the diagnostic switch open
+            // even when the destination only returns a subset of these errors.
+            const ErrSet = @TypeOf(parse_err) || CompatibilityError || Error || error{Unknown};
+            var err: ErrSet = parse_err;
+
+            // An allocation failure is not a reason to try a compatibility handler.
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+
             // If we get an error parsing a field, then we try to fall
             // back to compatibility handlers if able.
             if (@hasDecl(T, "compatibility")) {
                 // If we have a compatibility handler for this key, then
                 // we call it and see if it handles the error.
-                if (T.compatibility.get(key)) |handler| {
-                    if (handler(dst, arena_alloc, key, value)) {
+                if (T.compatibility.get(key)) |handler| compat: {
+                    const handled = handler(dst, arena_alloc, key, value) catch |compat_error| {
+                        err = compat_error;
+                        break :compat;
+                    };
+                    if (handled) {
                         log.info(
                             "compatibility handler for {s} handled error, you may be using a deprecated field: {}",
                             .{ key, err },
@@ -151,32 +164,35 @@ pub fn parse(
 
             if (comptime !canTrackDiags(T)) return err;
 
-            // The error set is dependent on comptime T, so we always add
-            // an extra error so we can have the "else" below.
-            const ErrSet = @TypeOf(err) || error{ Unknown, OutOfMemory } || Error;
-            const message: [:0]const u8 = switch (@as(ErrSet, @errorCast(err))) {
+            const message: [:0]const u8 = switch (err) {
                 // OOM is not recoverable since we need to allocate to
                 // track more error messages.
                 error.OutOfMemory => return err,
                 error.InvalidField => "unknown field",
                 error.ValueRequired => formatValueRequired(T, arena_alloc, key) catch "value required",
                 error.InvalidValue => formatInvalidValue(T, arena_alloc, key, value) catch "invalid value",
-                else => try std.fmt.allocPrintZ(
-                    arena_alloc,
+                else => try arena_alloc.printSentinel(
                     "unknown error {}",
                     .{err},
+                    0,
                 ),
             };
 
             // Add our diagnostic
             try dst._diagnostics.append(arena_alloc, .{
-                .key = try arena_alloc.dupeZ(u8, key),
+                .key = try arena_alloc.dupeSentinel(u8, key, 0),
                 .message = message,
                 .location = try diags.Location.fromIter(iter, arena_alloc),
             });
         };
     }
 }
+
+pub const CompatibilityError = error{
+    OutOfMemory,
+    ValueRequired,
+    InvalidValue,
+};
 
 /// The function type for a compatibility handler. The compatibility
 /// handler is documented in the `parse` function documentation.
@@ -186,17 +202,15 @@ pub fn parse(
 /// naturally occurring error will continue to be processed as if
 /// this compatibility handler was not present.
 ///
-/// Compatibility handlers aren't allowed to return errors because
-/// they're generally only called in error cases, so we already have
-/// an error message to show users. If there is an error in handling
-/// the compatibility, then the handler should return false.
+/// If a handler recognizes the deprecated setting but cannot parse its
+/// value, its error is used instead of the original parsing error.
 pub fn CompatibilityHandler(comptime T: type) type {
     return *const fn (
         dst: *T,
         alloc: Allocator,
         key: []const u8,
         value: ?[]const u8,
-    ) bool;
+    ) CompatibilityError!bool;
 }
 
 /// Convenience function to create a compatibility handler that
@@ -213,16 +227,14 @@ pub fn compatibilityRenamed(
             alloc: Allocator,
             key: []const u8,
             value: ?[]const u8,
-        ) bool {
+        ) CompatibilityError!bool {
             _ = key;
-
             parseIntoField(T, alloc, dst, to, value) catch |err| {
-                log.warn("error parsing renamed field {s}: {}", .{
-                    to,
-                    err,
-                });
-
-                return false;
+                return switch (@as(@TypeOf(err) || CompatibilityError, err)) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.ValueRequired => error.ValueRequired,
+                    else => error.InvalidValue,
+                };
             };
 
             return true;
@@ -234,14 +246,16 @@ fn formatValueRequired(
     comptime T: type,
     arena_alloc: std.mem.Allocator,
     key: []const u8,
-) std.mem.Allocator.Error![:0]const u8 {
-    var buf = std.ArrayList(u8).init(arena_alloc);
-    errdefer buf.deinit();
-    const writer = buf.writer();
+) std.Io.Writer.Error![:0]const u8 {
+    var stream: std.Io.Writer.Allocating = .init(arena_alloc);
+    const writer = &stream.writer;
+
     try writer.print("value required", .{});
     try formatValues(T, key, writer);
     try writer.writeByte(0);
-    return buf.items[0 .. buf.items.len - 1 :0];
+
+    const written = stream.written();
+    return written[0 .. written.len - 1 :0];
 }
 
 fn formatInvalidValue(
@@ -249,27 +263,33 @@ fn formatInvalidValue(
     arena_alloc: std.mem.Allocator,
     key: []const u8,
     value: ?[]const u8,
-) std.mem.Allocator.Error![:0]const u8 {
-    var buf = std.ArrayList(u8).init(arena_alloc);
-    errdefer buf.deinit();
-    const writer = buf.writer();
+) std.Io.Writer.Error![:0]const u8 {
+    var stream: std.Io.Writer.Allocating = .init(arena_alloc);
+    const writer = &stream.writer;
+
     try writer.print("invalid value \"{?s}\"", .{value});
     try formatValues(T, key, writer);
     try writer.writeByte(0);
-    return buf.items[0 .. buf.items.len - 1 :0];
+
+    const written = stream.written();
+    return written[0 .. written.len - 1 :0];
 }
 
-fn formatValues(comptime T: type, key: []const u8, writer: anytype) std.mem.Allocator.Error!void {
+fn formatValues(
+    comptime T: type,
+    key: []const u8,
+    writer: *std.Io.Writer,
+) std.Io.Writer.Error!void {
     @setEvalBranchQuota(2000);
     const typeinfo = @typeInfo(T);
-    inline for (typeinfo.@"struct".fields) |f| {
-        if (std.mem.eql(u8, key, f.name)) {
-            switch (@typeInfo(f.type)) {
+    inline for (typeinfo.@"struct".field_names, typeinfo.@"struct".field_types) |f, f_type| {
+        if (std.mem.eql(u8, key, f)) {
+            switch (@typeInfo(f_type)) {
                 .@"enum" => |e| {
                     try writer.print(", valid values are: ", .{});
-                    inline for (e.fields, 0..) |field, i| {
+                    inline for (e.field_names, 0..) |field, i| {
                         if (i != 0) try writer.print(", ", .{});
-                        try writer.print("{s}", .{field.name});
+                        try writer.print("{s}", .{field});
                     }
                 },
                 else => {},
@@ -299,14 +319,14 @@ pub fn parseIntoField(
     const info = @typeInfo(T);
     assert(info == .@"struct");
 
-    inline for (info.@"struct".fields) |field| {
-        if (field.name[0] != '_' and mem.eql(u8, field.name, key)) {
+    inline for (info.@"struct".field_names, info.@"struct".field_types, info.@"struct".field_attrs) |field, field_type, field_attrs| {
+        if (field[0] != '_' and mem.eql(u8, field, key)) {
             // For optional fields, we just treat it as the child type.
             // This lets optional fields default to null but get set by
             // the CLI.
-            const Field = switch (@typeInfo(field.type)) {
+            const Field = switch (@typeInfo(field_type)) {
                 .optional => |opt| opt.child,
-                else => field.type,
+                else => field_type,
             };
             const fieldInfo = @typeInfo(Field);
             const canHaveDecls = fieldInfo == .@"struct" or
@@ -319,12 +339,11 @@ pub fn parseIntoField(
                 if (v.len != 0) break :default;
                 // Set default value if possible.
                 if (canHaveDecls and @hasDecl(Field, "init")) {
-                    try @field(dst, field.name).init(alloc);
+                    try @field(dst, field).init(alloc);
                     return;
                 }
-                const raw = field.default_value_ptr orelse break :default;
-                const ptr: *const field.type = @alignCast(@ptrCast(raw));
-                @field(dst, field.name) = ptr.*;
+                const default = field_attrs.defaultValue(field_type) orelse break :default;
+                @field(dst, field) = default;
                 return;
             }
 
@@ -333,21 +352,21 @@ pub fn parseIntoField(
             if (canHaveDecls) {
                 if (@hasDecl(Field, "parseCLI")) {
                     const fnInfo = @typeInfo(@TypeOf(Field.parseCLI)).@"fn";
-                    switch (fnInfo.params.len) {
+                    switch (fnInfo.param_types.len) {
                         // 1 arg = (input) => output
-                        1 => @field(dst, field.name) = try Field.parseCLI(value),
+                        1 => @field(dst, field) = try Field.parseCLI(value),
 
                         // 2 arg = (self, input) => void
-                        2 => switch (@typeInfo(field.type)) {
+                        2 => switch (@typeInfo(field_type)) {
                             .@"struct",
                             .@"union",
                             .@"enum",
-                            => try @field(dst, field.name).parseCLI(value),
+                            => try @field(dst, field).parseCLI(value),
 
                             // If the field is optional and set, then we use
                             // the pointer value directly into it. If its not
                             // set we need to create a new instance.
-                            .optional => if (@field(dst, field.name)) |*v| {
+                            .optional => if (@field(dst, field)) |*v| {
                                 try v.parseCLI(value);
                             } else {
                                 // Note: you cannot do @field(dst, name) = undefined
@@ -355,25 +374,25 @@ pub fn parseIntoField(
                                 // in ReleaseFast modes.
                                 var tmp: Field = undefined;
                                 try tmp.parseCLI(value);
-                                @field(dst, field.name) = tmp;
+                                @field(dst, field) = tmp;
                             },
 
                             else => @compileError("unexpected field type"),
                         },
 
                         // 3 arg = (self, alloc, input) => void
-                        3 => switch (@typeInfo(field.type)) {
+                        3 => switch (@typeInfo(field_type)) {
                             .@"struct",
                             .@"union",
                             .@"enum",
-                            => try @field(dst, field.name).parseCLI(alloc, value),
+                            => try @field(dst, field).parseCLI(alloc, value),
 
-                            .optional => if (@field(dst, field.name)) |*v| {
+                            .optional => if (@field(dst, field)) |*v| {
                                 try v.parseCLI(alloc, value);
                             } else {
                                 var tmp: Field = undefined;
                                 try tmp.parseCLI(alloc, value);
-                                @field(dst, field.name) = tmp;
+                                @field(dst, field) = tmp;
                             },
 
                             else => @compileError("unexpected field type"),
@@ -387,7 +406,7 @@ pub fn parseIntoField(
             }
 
             // No parseCLI, magic the value based on the type
-            @field(dst, field.name) = switch (Field) {
+            @field(dst, field) = switch (Field) {
                 []const u8 => value: {
                     const slice = value orelse return error.ValueRequired;
                     const buf = try alloc.alloc(u8, slice.len);
@@ -469,35 +488,30 @@ pub fn parseTaggedUnion(comptime T: type, alloc: Allocator, v: []const u8) !T {
     const value = if (colon_idx < v.len) v[colon_idx + 1 ..] else "";
 
     // Find the field in the union that matches the tag.
-    inline for (info.fields) |field| {
-        if (mem.eql(u8, field.name, tag_str)) {
+    inline for (info.field_names, info.field_types) |field_name, field_type| {
+        if (mem.eql(u8, field_name, tag_str)) {
             // Special case void types where we don't need a value.
-            if (field.type == void) {
+            if (field_type == void) {
                 if (value.len > 0) return error.InvalidValue;
-                return @unionInit(T, field.name, {});
+                return @unionInit(T, field_name, {});
             }
 
             // We need to create a struct that looks like this union field.
             // This lets us use parseIntoField as if its a dedicated struct.
-            const Target = @Type(.{ .@"struct" = .{
-                .layout = .auto,
-                .fields = &.{.{
-                    .name = field.name,
-                    .type = field.type,
-                    .default_value_ptr = null,
-                    .is_comptime = false,
-                    .alignment = @alignOf(field.type),
-                }},
-                .decls = &.{},
-                .is_tuple = false,
-            } });
+            const Target = @Struct(
+                .auto,
+                null,
+                &.{field_name},
+                &.{field_type},
+                &.{.{ .@"align" = @alignOf(field_type) }},
+            );
 
             // Parse the value into the struct
             var t: Target = undefined;
-            try parseIntoField(Target, alloc, &t, field.name, value);
+            try parseIntoField(Target, alloc, &t, field_name, value);
 
             // Build our union
-            return @unionInit(T, field.name, @field(t, field.name));
+            return @unionInit(T, field_name, @field(t, field_name));
         }
     }
 
@@ -506,13 +520,18 @@ pub fn parseTaggedUnion(comptime T: type, alloc: Allocator, v: []const u8) !T {
 
 fn parseStruct(comptime T: type, alloc: Allocator, v: []const u8) !T {
     return switch (@typeInfo(T).@"struct".layout) {
-        .auto => parseAutoStruct(T, alloc, v),
+        .auto => parseAutoStruct(T, alloc, v, null),
         .@"packed" => parsePackedStruct(T, v),
         else => @compileError("unsupported struct layout"),
     };
 }
 
-pub fn parseAutoStruct(comptime T: type, alloc: Allocator, v: []const u8) !T {
+pub fn parseAutoStruct(
+    comptime T: type,
+    alloc: Allocator,
+    v: []const u8,
+    default_: ?T,
+) !T {
     const info = @typeInfo(T).@"struct";
     comptime assert(info.layout == .auto);
 
@@ -524,34 +543,40 @@ pub fn parseAutoStruct(comptime T: type, alloc: Allocator, v: []const u8) !T {
 
     // Keep track of which fields were set so we can error if a required
     // field was not set.
-    const FieldSet = std.StaticBitSet(info.fields.len);
-    var fields_set: FieldSet = .initEmpty();
+    const FieldSet = std.bit_set.Static(info.field_names.len);
+    var fields_set: FieldSet = .empty;
 
-    // We split each value by ","
-    var iter = std.mem.splitSequence(u8, v, ",");
-    loop: while (iter.next()) |entry| {
+    // We split each value by "," allowing for quoting and escaping.
+    var iter: CommaSplitter = .init(v);
+    loop: while (try iter.next()) |entry| {
         // Find the key/value, trimming whitespace. The value may be quoted
         // which we strip the quotes from.
         const idx = mem.indexOf(u8, entry, ":") orelse return error.InvalidValue;
         const key = std.mem.trim(u8, entry[0..idx], whitespace);
+
+        // used if we need to decode a double-quoted string.
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+
         const value = value: {
-            var value = std.mem.trim(u8, entry[idx + 1 ..], whitespace);
+            const value = std.mem.trim(u8, entry[idx + 1 ..], whitespace);
 
             // Detect a quoted string.
             if (value.len >= 2 and
                 value[0] == '"' and
                 value[value.len - 1] == '"')
             {
-                // Trim quotes since our CLI args processor expects
-                // quotes to already be gone.
-                value = value[1 .. value.len - 1];
+                // Decode a double-quoted string as a Zig string literal.
+                const parsed = try std.zig.string_literal.parseWrite(&buf.writer, value);
+                if (parsed == .failure) return error.InvalidValue;
+                break :value buf.written();
             }
 
             break :value value;
         };
 
-        inline for (info.fields, 0..) |field, i| {
-            if (std.mem.eql(u8, field.name, key)) {
+        inline for (info.field_names, 0..) |field, i| {
+            if (std.mem.eql(u8, field, key)) {
                 try parseIntoField(T, alloc, &result, key, value);
                 fields_set.set(i);
                 continue :loop;
@@ -563,18 +588,25 @@ pub fn parseAutoStruct(comptime T: type, alloc: Allocator, v: []const u8) !T {
     }
 
     // Ensure all required fields are set
-    inline for (info.fields, 0..) |field, i| {
+    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |field, field_type, field_attrs, i| {
         if (!fields_set.isSet(i)) {
-            const default_ptr = field.default_value_ptr orelse return error.InvalidValue;
-            const typed_ptr: *const field.type = @alignCast(@ptrCast(default_ptr));
-            @field(result, field.name) = typed_ptr.*;
+            @field(result, field) = default: {
+                // If we're given a default value then we inherit those.
+                // Otherwise we use the default values as specified by the
+                // struct.
+                if (default_) |default| {
+                    break :default @field(default, field);
+                } else {
+                    break :default field_attrs.defaultValue(field_type) orelse return error.InvalidValue;
+                }
+            };
         }
     }
 
     return result;
 }
 
-fn parsePackedStruct(comptime T: type, v: []const u8) !T {
+pub fn parsePackedStruct(comptime T: type, v: []const u8) !T {
     const info = @typeInfo(T).@"struct";
     comptime assert(info.layout == .@"packed");
 
@@ -584,9 +616,9 @@ fn parsePackedStruct(comptime T: type, v: []const u8) !T {
     // turn on or off all of the struct's fields.
     bools: {
         const b = parseBool(v) catch break :bools;
-        inline for (info.fields) |field| {
-            assert(field.type == bool);
-            @field(result, field.name) = b;
+        inline for (info.field_names, info.field_types) |field, field_type| {
+            assert(field_type == bool);
+            @field(result, field) = b;
         }
         return result;
     }
@@ -606,10 +638,10 @@ fn parsePackedStruct(comptime T: type, v: []const u8) !T {
             }
         };
 
-        inline for (info.fields) |field| {
-            assert(field.type == bool);
-            if (std.mem.eql(u8, field.name, part)) {
-                @field(result, field.name) = value;
+        inline for (info.field_names, info.field_types) |field, field_type| {
+            assert(field_type == bool);
+            if (std.mem.eql(u8, field, part)) {
+                @field(result, field) = value;
                 continue :loop;
             }
         }
@@ -647,7 +679,7 @@ test "parse: simple" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a=42 --b --b-f=false",
     );
@@ -659,7 +691,7 @@ test "parse: simple" {
     try testing.expect(!data.@"b-f");
 
     // Reparsing works
-    var iter2 = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter2 = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a=84",
     );
@@ -681,7 +713,7 @@ test "parse: quoted value" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a=\"42\" --b=\"hello!\"",
     );
@@ -701,7 +733,7 @@ test "parse: empty value resets to default" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a= --b=",
     );
@@ -720,7 +752,7 @@ test "parse: positional arguments are invalid" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a=84 what",
     );
@@ -744,7 +776,7 @@ test "parse: diagnostic tracking" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--what --a=42",
     );
@@ -773,15 +805,13 @@ test "parse: diagnostic location" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var fbs = std.io.fixedBufferStream(
+    var r: std.Io.Reader = .fixed(
         \\a=42
         \\what
         \\b=two
     );
-    const r = fbs.reader();
 
-    const Iter = LineIterator(@TypeOf(r));
-    var iter: Iter = .{ .r = r, .filepath = "test" };
+    var iter: LineIterator = .{ .r = &r, .filepath = "test" };
     try parse(@TypeOf(data), testing.allocator, &data, &iter);
     try testing.expect(data._arena != null);
     try testing.expectEqualStrings("42", data.a);
@@ -814,7 +844,7 @@ test "parse: compatibility handler" {
             alloc: Allocator,
             key: []const u8,
             value: ?[]const u8,
-        ) bool {
+        ) CompatibilityError!bool {
             _ = alloc;
             if (std.mem.eql(u8, key, "a")) {
                 if (value) |v| {
@@ -830,7 +860,7 @@ test "parse: compatibility handler" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--a=yuh",
     );
@@ -856,7 +886,7 @@ test "parse: compatibility renamed" {
     } = .{};
     defer if (data._arena) |arena| arena.deinit();
 
-    var iter = try std.process.ArgIteratorGeneral(.{}).init(
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--old=true --b=true",
     );
@@ -865,6 +895,30 @@ test "parse: compatibility renamed" {
     try testing.expect(data._arena != null);
     try testing.expect(data.a);
     try testing.expect(data.b);
+}
+
+test "parse: compatibility renamed propagates allocation failure" {
+    const testing = std.testing;
+    var data: struct {
+        a: ?[]const u8 = null,
+        _arena: ?ArenaAllocator = null,
+
+        pub const compatibility: std.StaticStringMap(
+            CompatibilityHandler(@This()),
+        ) = .initComptime(&.{
+            .{ "old", compatibilityRenamed(@This(), "a") },
+        });
+    } = .{};
+
+    var iter = try std.process.Args.IteratorGeneral(.{}).init(
+        testing.allocator,
+        "--old=value",
+    );
+    defer iter.deinit();
+
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, parse(@TypeOf(data), failing.allocator(), &data, &iter));
+    try testing.expect(data._arena == null);
 }
 
 test "parseIntoField: ignore underscore-prefixed fields" {
@@ -1335,8 +1389,11 @@ pub fn ArgsIterator(comptime Iterator: type) type {
 }
 
 /// Create an args iterator for the process args. This will skip argv0.
-pub fn argsIterator(alloc_gpa: Allocator) internal_os.args.ArgIterator.InitError!ArgsIterator(internal_os.args.ArgIterator) {
-    var iter = try internal_os.args.iterator(alloc_gpa);
+pub fn argsIterator(
+    alloc_gpa: Allocator,
+    args: std.process.Args,
+) std.process.Args.Iterator.InitError!ArgsIterator(std.process.Args.Iterator) {
+    var iter: std.process.Args.Iterator = try .initAllocator(args, alloc_gpa);
     errdefer iter.deinit();
     _ = iter.next(); // skip argv0
     return .{ .iterator = iter };
@@ -1345,7 +1402,7 @@ pub fn argsIterator(alloc_gpa: Allocator) internal_os.args.ArgIterator.InitError
 test "ArgsIterator" {
     const testing = std.testing;
 
-    const child = try std.process.ArgIteratorGeneral(.{}).init(
+    const child = try std.process.Args.IteratorGeneral(.{}).init(
         testing.allocator,
         "--what +list-things --a=42",
     );
@@ -1362,115 +1419,135 @@ test "ArgsIterator" {
 /// Returns an iterator (implements "next") that reads CLI args by line.
 /// Each CLI arg is expected to be a single line. This is used to implement
 /// configuration files.
-pub fn LineIterator(comptime ReaderType: type) type {
-    return struct {
-        const Self = @This();
+pub const LineIterator = struct {
+    const Self = @This();
 
-        /// The maximum size a single line can be. We don't expect any
-        /// CLI arg to exceed this size. Can't wait to git blame this in
-        /// like 4 years and be wrong about this.
-        pub const MAX_LINE_SIZE = 4096;
+    /// The maximum size a single line can be. We don't expect any
+    /// CLI arg to exceed this size. Can't wait to git blame this in
+    /// like 4 years and be wrong about this.
+    pub const MAX_LINE_SIZE = 4096;
 
-        /// Our stateful reader.
-        r: ReaderType,
+    /// Our stateful reader.
+    r: *std.Io.Reader,
 
-        /// Filepath that is used for diagnostics. This is only used for
-        /// diagnostic messages so it can be formatted however you want.
-        /// It is prefixed to the messages followed by the line number.
-        filepath: []const u8 = "",
+    /// Filepath that is used for diagnostics. This is only used for
+    /// diagnostic messages so it can be formatted however you want.
+    /// It is prefixed to the messages followed by the line number.
+    filepath: []const u8 = "",
 
-        /// The current line that we're on. This is 1-indexed because
-        /// lines are generally 1-indexed in the real world. The value
-        /// can be zero if we haven't read any lines yet.
-        line: usize = 0,
+    /// The current line that we're on. This is 1-indexed because
+    /// lines are generally 1-indexed in the real world. The value
+    /// can be zero if we haven't read any lines yet.
+    line: usize = 0,
 
-        /// This is the buffer where we store the current entry that
-        /// is formatted to be compatible with the parse function.
-        entry: [MAX_LINE_SIZE]u8 = [_]u8{ '-', '-' } ++ ([_]u8{0} ** (MAX_LINE_SIZE - 2)),
+    /// This is the buffer where we store the current entry that
+    /// is formatted to be compatible with the parse function.
+    entry: [MAX_LINE_SIZE]u8 = entry: {
+        var buf: [MAX_LINE_SIZE]u8 = @splat(0);
+        @memcpy(buf[0..2], "--");
+        break :entry buf;
+    },
 
-        pub fn next(self: *Self) ?[]const u8 {
-            // TODO: detect "--" prefixed lines and give a friendlier error
-            const buf = buf: {
-                while (true) {
-                    // Read the full line
-                    var entry = self.r.readUntilDelimiterOrEof(self.entry[2..], '\n') catch |err| switch (err) {
-                        inline else => |e| {
-                            log.warn("cannot read from \"{s}\": {}", .{ self.filepath, e });
-                            return null;
-                        },
-                    } orelse return null;
+    pub fn init(reader: *std.Io.Reader) Self {
+        return .{ .r = reader };
+    }
 
-                    // Increment our line counter
-                    self.line += 1;
+    pub fn next(self: *Self) ?[]const u8 {
+        // First prime the reader.
+        // File readers at least are initialized with a size of 0,
+        // and this will actually prompt the reader to get the actual
+        // size of the file, which will be used in the EOF check below.
+        //
+        // This will also optimize reads down the line as we're
+        // more likely to beworking with buffered data.
+        //
+        // fillMore asserts that the buffer has available capacity,
+        // so skip this if it's full.
+        if (self.r.bufferedLen() < self.r.buffer.len) {
+            self.r.fillMore() catch {};
+        }
 
-                    // Trim any whitespace (including CR) around it
-                    const trim = std.mem.trim(u8, entry, whitespace ++ "\r");
-                    if (trim.len != entry.len) {
-                        std.mem.copyForwards(u8, entry, trim);
-                        entry = entry[0..trim.len];
-                    }
+        var writer: std.Io.Writer = .fixed(self.entry[2..]);
 
-                    // Ignore blank lines and comments
-                    if (entry.len == 0 or entry[0] == '#') continue;
+        var entry = while (self.r.seek != self.r.end) {
+            // Reset write head
+            writer.end = 0;
 
-                    // Trim spaces around '='
-                    if (mem.indexOf(u8, entry, "=")) |idx| {
-                        const key = std.mem.trim(u8, entry[0..idx], whitespace);
-                        const value = value: {
-                            var value = std.mem.trim(u8, entry[idx + 1 ..], whitespace);
+            _ = self.r.streamDelimiterEnding(&writer, '\n') catch |e| {
+                log.warn("cannot read from \"{s}\": {}", .{ self.filepath, e });
+                return null;
+            };
+            _ = self.r.discardDelimiterInclusive('\n') catch {};
 
-                            // Detect a quoted string.
-                            if (value.len >= 2 and
-                                value[0] == '"' and
-                                value[value.len - 1] == '"')
-                            {
-                                // Trim quotes since our CLI args processor expects
-                                // quotes to already be gone.
-                                value = value[1 .. value.len - 1];
-                            }
+            var entry = writer.buffered();
+            self.line += 1;
 
-                            break :value value;
-                        };
+            // Trim any whitespace (including CR) around it
+            const trim = std.mem.trim(u8, entry, whitespace ++ "\r");
+            if (trim.len != entry.len) {
+                std.mem.copyForwards(u8, entry, trim);
+                entry = entry[0..trim.len];
+            }
 
-                        const len = key.len + value.len + 1;
-                        if (entry.len != len) {
-                            std.mem.copyForwards(u8, entry, key);
-                            entry[key.len] = '=';
-                            std.mem.copyForwards(u8, entry[key.len + 1 ..], value);
-                            entry = entry[0..len];
-                        }
-                    }
-
-                    break :buf entry;
+            // Ignore blank lines and comments. If this line consumed the
+            // remaining buffer, refill before the loop condition checks for
+            // more data.
+            if (entry.len == 0 or entry[0] == '#') {
+                if (self.r.seek == self.r.end) {
+                    self.r.fillMore() catch {};
                 }
+                continue;
+            }
+            break entry;
+        } else return null;
+
+        if (mem.indexOf(u8, entry, "=")) |idx| {
+            const key = std.mem.trim(u8, entry[0..idx], whitespace);
+            const value = value: {
+                var value = std.mem.trim(u8, entry[idx + 1 ..], whitespace);
+
+                // Detect a quoted string.
+                if (value.len >= 2 and
+                    value[0] == '"' and
+                    value[value.len - 1] == '"')
+                {
+                    // Trim quotes since our CLI args processor expects
+                    // quotes to already be gone.
+                    value = value[1 .. value.len - 1];
+                }
+
+                break :value value;
             };
 
-            // We need to reslice so that we include our '--' at the beginning
-            // of our buffer so that we can trick the CLI parser to treat it
-            // as CLI args.
-            return self.entry[0 .. buf.len + 2];
+            const len = key.len + value.len + 1;
+            if (entry.len != len) {
+                std.mem.copyForwards(u8, entry, key);
+                entry[key.len] = '=';
+                std.mem.copyForwards(u8, entry[key.len + 1 ..], value);
+                entry = entry[0..len];
+            }
         }
 
-        /// Returns a location for a diagnostic message.
-        pub fn location(
-            self: *const Self,
-            alloc: Allocator,
-        ) Allocator.Error!?diags.Location {
-            // If we have no filepath then we have no location.
-            if (self.filepath.len == 0) return null;
+        // We need to reslice so that we include our '--' at the beginning
+        // of our buffer so that we can trick the CLI parser to treat it
+        // as CLI args.
+        return self.entry[0 .. entry.len + 2];
+    }
 
-            return .{ .file = .{
-                .path = try alloc.dupe(u8, self.filepath),
-                .line = self.line,
-            } };
-        }
-    };
-}
+    /// Returns a location for a diagnostic message.
+    pub fn location(
+        self: *const Self,
+        alloc: Allocator,
+    ) Allocator.Error!?diags.Location {
+        // If we have no filepath then we have no location.
+        if (self.filepath.len == 0) return null;
 
-// Constructs a LineIterator (see docs for that).
-fn lineIterator(reader: anytype) LineIterator(@TypeOf(reader)) {
-    return .{ .r = reader };
-}
+        return .{ .file = .{
+            .path = try alloc.dupe(u8, self.filepath),
+            .line = self.line,
+        } };
+    }
+};
 
 /// An iterator valid for arg parsing from a slice.
 pub const SliceIterator = struct {
@@ -1493,7 +1570,7 @@ pub fn sliceIterator(slice: []const []const u8) SliceIterator {
 
 test "LineIterator" {
     const testing = std.testing;
-    var fbs = std.io.fixedBufferStream(
+    var reader: std.Io.Reader = .fixed(
         \\A
         \\B=42
         \\C
@@ -1508,7 +1585,7 @@ test "LineIterator" {
         \\F=  "value "
     );
 
-    var iter = lineIterator(fbs.reader());
+    var iter: LineIterator = .init(&reader);
     try testing.expectEqualStrings("--A", iter.next().?);
     try testing.expectEqualStrings("--B=42", iter.next().?);
     try testing.expectEqualStrings("--C", iter.next().?);
@@ -1521,9 +1598,9 @@ test "LineIterator" {
 
 test "LineIterator end in newline" {
     const testing = std.testing;
-    var fbs = std.io.fixedBufferStream("A\n\n");
+    var reader: std.Io.Reader = .fixed("A\n\n");
 
-    var iter = lineIterator(fbs.reader());
+    var iter: LineIterator = .init(&reader);
     try testing.expectEqualStrings("--A", iter.next().?);
     try testing.expectEqual(@as(?[]const u8, null), iter.next());
     try testing.expectEqual(@as(?[]const u8, null), iter.next());
@@ -1531,9 +1608,9 @@ test "LineIterator end in newline" {
 
 test "LineIterator spaces around '='" {
     const testing = std.testing;
-    var fbs = std.io.fixedBufferStream("A = B\n\n");
+    var reader: std.Io.Reader = .fixed("A = B\n\n");
 
-    var iter = lineIterator(fbs.reader());
+    var iter: LineIterator = .init(&reader);
     try testing.expectEqualStrings("--A=B", iter.next().?);
     try testing.expectEqual(@as(?[]const u8, null), iter.next());
     try testing.expectEqual(@as(?[]const u8, null), iter.next());
@@ -1541,20 +1618,74 @@ test "LineIterator spaces around '='" {
 
 test "LineIterator no value" {
     const testing = std.testing;
-    var fbs = std.io.fixedBufferStream("A = \n\n");
+    var reader: std.Io.Reader = .fixed("A = \n\n");
 
-    var iter = lineIterator(fbs.reader());
+    var iter: LineIterator = .init(&reader);
     try testing.expectEqualStrings("--A=", iter.next().?);
     try testing.expectEqual(@as(?[]const u8, null), iter.next());
 }
 
 test "LineIterator with CRLF line endings" {
     const testing = std.testing;
-    var fbs = std.io.fixedBufferStream("A\r\nB = C\r\n");
+    var reader: std.Io.Reader = .fixed("A\r\nB = C\r\n");
 
-    var iter = lineIterator(fbs.reader());
+    var iter: LineIterator = .init(&reader);
     try testing.expectEqualStrings("--A", iter.next().?);
     try testing.expectEqualStrings("--B=C", iter.next().?);
     try testing.expectEqual(@as(?[]const u8, null), iter.next());
     try testing.expectEqual(@as(?[]const u8, null), iter.next());
+}
+
+test "LineIterator with buffered reader" {
+    const testing = std.testing;
+    var f: std.Io.Reader = .fixed("A\nB = C\n");
+    var buf: [2]u8 = undefined;
+    var r = f.limited(.unlimited, &buf);
+    const reader = &r.interface;
+
+    var iter: LineIterator = .init(reader);
+    try testing.expectEqualStrings("--A", iter.next().?);
+    try testing.expectEqualStrings("--B=C", iter.next().?);
+    try testing.expectEqual(@as(?[]const u8, null), iter.next());
+    try testing.expectEqual(@as(?[]const u8, null), iter.next());
+}
+
+test "LineIterator with buffered and primed reader" {
+    const testing = std.testing;
+    var f: std.Io.Reader = .fixed("A\nB = C\n");
+    var buf: [2]u8 = undefined;
+    var r = f.limited(.unlimited, &buf);
+    const reader = &r.interface;
+
+    try reader.fill(buf.len);
+
+    var iter: LineIterator = .init(reader);
+    try testing.expectEqualStrings("--A", iter.next().?);
+    try testing.expectEqualStrings("--B=C", iter.next().?);
+    try testing.expectEqual(@as(?[]const u8, null), iter.next());
+    try testing.expectEqual(@as(?[]const u8, null), iter.next());
+}
+
+test "LineIterator refills after ignored line at buffer boundary" {
+    const testing = std.testing;
+
+    {
+        var f: std.Io.Reader = .fixed("#\nA\n");
+        var buf: [2]u8 = undefined;
+        var r = f.limited(.unlimited, &buf);
+        var iter: LineIterator = .init(&r.interface);
+
+        try testing.expectEqualStrings("--A", iter.next().?);
+        try testing.expectEqual(@as(?[]const u8, null), iter.next());
+    }
+
+    {
+        var f: std.Io.Reader = .fixed("\nA\n");
+        var buf: [1]u8 = undefined;
+        var r = f.limited(.unlimited, &buf);
+        var iter: LineIterator = .init(&r.interface);
+
+        try testing.expectEqualStrings("--A", iter.next().?);
+        try testing.expectEqual(@as(?[]const u8, null), iter.next());
+    }
 }

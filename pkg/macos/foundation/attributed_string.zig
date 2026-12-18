@@ -10,7 +10,7 @@ pub const AttributedString = opaque {
         str: *foundation.String,
         attributes: *foundation.Dictionary,
     ) Allocator.Error!*AttributedString {
-        return @constCast(@ptrCast(c.CFAttributedStringCreate(
+        return @ptrCast(@constCast(c.CFAttributedStringCreate(
             null,
             @ptrCast(str),
             @ptrCast(attributes),
@@ -54,7 +54,7 @@ pub const MutableAttributedString = opaque {
     ) void {
         c.CFAttributedStringReplaceString(
             @ptrCast(self),
-            @bitCast(range),
+            range.cval(),
             @ptrCast(replacement),
         );
     }
@@ -75,7 +75,7 @@ pub const MutableAttributedString = opaque {
 
         c.CFAttributedStringSetAttribute(
             @ptrCast(self),
-            @bitCast(range),
+            range.cval(),
             @ptrCast(key_arg),
             value,
         );

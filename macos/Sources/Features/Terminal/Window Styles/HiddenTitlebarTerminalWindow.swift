@@ -1,6 +1,9 @@
 import AppKit
 
 class HiddenTitlebarTerminalWindow: TerminalWindow {
+    // No titlebar, we don't support accessories.
+    override var supportsPillAccessory: Bool { false }
+
     override func awakeFromNib() {
         super.awakeFromNib()
 
@@ -31,7 +34,7 @@ class HiddenTitlebarTerminalWindow: TerminalWindow {
         .closable,
         .miniaturizable,
     ]
-    
+
     /// Apply the hidden titlebar style.
     private func reapplyHiddenStyle() {
         // If our window is fullscreen then we don't reapply the hidden style because
@@ -40,7 +43,7 @@ class HiddenTitlebarTerminalWindow: TerminalWindow {
         if terminalController?.fullscreenStyle?.isFullscreen ?? false {
             return
         }
-        
+
         // Apply our style mask while preserving the .fullScreen option
         if styleMask.contains(.fullScreen) {
             styleMask = Self.hiddenStyleMask.union([.fullScreen])
@@ -66,6 +69,18 @@ class HiddenTitlebarTerminalWindow: TerminalWindow {
         if let themeFrame = contentView?.superview,
            let titleBarContainer = themeFrame.firstDescendant(withClassName: "NSTitlebarContainerView") {
             titleBarContainer.isHidden = true
+        }
+
+        // It seems AppKit moves `NSScrollPocket` to the title bar on macOS 27.
+        // We should hide it to prevent it covering terminal contents.
+        //
+        // Linked issue: https://github.com/ghostty-org/ghostty/issues/13390
+        // Reference: https://developer.apple.com/forums/thread/798392?answerId=856013022#856013022
+        // Note: hiding `NSTitlebarBackgroundView` won't work here, because it later uses the pocket view from the `SurfaceScrollView`.
+        if #available(macOS 27, *),
+           let themeFrame = contentView?.superview,
+           let scrollPocket = themeFrame.firstDescendant(withClassName: "NSScrollPocket") {
+            scrollPocket.isHidden = true
         }
     }
 

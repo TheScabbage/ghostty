@@ -6,10 +6,7 @@
 //!
 
 const std = @import("std");
-const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-
-const z2d = @import("z2d");
 
 const common = @import("common.zig");
 const Shade = common.Shade;
@@ -18,7 +15,6 @@ const Alignment = common.Alignment;
 const fill = common.fill;
 
 const font = @import("../../main.zig");
-const Sprite = @import("../../sprite.zig").Sprite;
 
 // Utility names for common fractions
 const one_eighth: f64 = 0.125;
@@ -152,7 +148,7 @@ pub fn blockShade(
         .y = @intCast(y),
         .width = @intCast(w),
         .height = @intCast(h),
-    }, @as(font.sprite.Color, @enumFromInt(@intFromEnum(shade))));
+    }, @as(font.sprite.Color, @fromBackingInt(@backingInt(shade))));
 }
 
 pub fn fullBlockShade(
@@ -165,7 +161,7 @@ pub fn fullBlockShade(
         0,
         @intCast(metrics.cell_width),
         @intCast(metrics.cell_height),
-        @as(font.sprite.Color, @enumFromInt(@intFromEnum(shade))),
+        @as(font.sprite.Color, @fromBackingInt(@backingInt(shade))),
     );
 }
 

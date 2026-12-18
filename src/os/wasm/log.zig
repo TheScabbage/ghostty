@@ -1,15 +1,27 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const wasm = @import("../wasm.zig");
-const wasm_target = @import("target.zig");
 
 // Use the correct implementation
-pub const log = if (wasm_target.target) |target| switch (target) {
-    .browser => Browser.log,
-} else @compileError("wasm target required");
+pub const log = Freestanding.log;
 
-/// Browser implementation calls an extern "log" function.
-pub const Browser = struct {
+/// A log function that discards everything. Since the format string and
+/// scope are comptime parameters, using this compiles out all logging
+/// machinery: call sites, format strings, and the std.fmt code they
+/// reference (~220KB in a ReleaseFast wasm build).
+pub fn noop(
+    comptime level: std.log.Level,
+    comptime scope: @TypeOf(.EnumLiteral),
+    comptime format: []const u8,
+    args: anytype,
+) void {
+    _ = level;
+    _ = scope;
+    _ = format;
+    _ = args;
+}
+
+/// Freestanding implementation calls an extern "log" function.
+pub const Freestanding = struct {
     // The function std.log will call.
     pub fn log(
         comptime level: std.log.Level,
@@ -31,9 +43,9 @@ pub const Browser = struct {
         // Format. We attempt to use a stack-allocated string first and if that
         // fails we'll try to allocate.
         var allocated: bool = false;
-        const str = nosuspend std.fmt.bufPrint(&buf, txt, args) catch str: {
+        const str = nosuspend std.mem.print(&buf, txt, args) catch str: {
             allocated = true;
-            break :str std.fmt.allocPrint(wasm.alloc, txt, args) catch return;
+            break :str wasm.alloc.print(txt, args) catch return;
         };
         defer if (allocated) wasm.alloc.free(str);
 

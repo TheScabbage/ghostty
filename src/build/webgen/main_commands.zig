@@ -2,15 +2,17 @@ const std = @import("std");
 const Action = @import("../../cli/ghostty.zig").Action;
 const help_strings = @import("help_strings");
 
-pub fn main() !void {
-    const output = std.io.getStdOut().writer();
-    try genActions(output);
+pub fn main(init: std.process.Init) !void {
+    var buffer: [2048]u8 = undefined;
+    var stdout_writer = std.Io.File.stdout().writer(init.io, &buffer);
+    const stdout = &stdout_writer.interface;
+    try genActions(stdout);
 }
 
 // Note: as a shortcut for defining inline editOnGithubLinks per cli action the user
 // is directed to the folder view on Github. This includes a README pointing them to
 // the files to edit.
-pub fn genActions(writer: anytype) !void {
+pub fn genActions(writer: *std.Io.Writer) !void {
     // Write the header
     try writer.writeAll(
         \\---
@@ -24,16 +26,16 @@ pub fn genActions(writer: anytype) !void {
         \\
     );
 
-    inline for (@typeInfo(Action).@"enum".fields) |field| {
-        const action = std.meta.stringToEnum(Action, field.name).?;
+    inline for (@typeInfo(Action).@"enum".field_names) |field| {
+        const action = std.meta.stringToEnum(Action, field).?;
 
         switch (action) {
-            .help, .version => try writer.writeAll("## " ++ field.name ++ "\n"),
-            else => try writer.writeAll("## " ++ field.name ++ "\n"),
+            .help, .version => try writer.writeAll("## " ++ field ++ "\n"),
+            else => try writer.writeAll("## " ++ field ++ "\n"),
         }
 
-        if (@hasDecl(help_strings.Action, field.name)) {
-            var iter = std.mem.splitScalar(u8, @field(help_strings.Action, field.name), '\n');
+        if (@hasDecl(help_strings.Action, field)) {
+            var iter = std.mem.splitScalar(u8, @field(help_strings.Action, field), '\n');
             var first = true;
             while (iter.next()) |s| {
                 try writer.writeAll(s);
@@ -42,8 +44,8 @@ pub fn genActions(writer: anytype) !void {
             }
             try writer.writeAll("\n```\n");
             switch (action) {
-                .help, .version => try writer.writeAll("ghostty --" ++ field.name ++ "\n"),
-                else => try writer.writeAll("ghostty +" ++ field.name ++ "\n"),
+                .help, .version => try writer.writeAll("ghostty --" ++ field ++ "\n"),
+                else => try writer.writeAll("ghostty +" ++ field ++ "\n"),
             }
             try writer.writeAll("```\n\n");
         }

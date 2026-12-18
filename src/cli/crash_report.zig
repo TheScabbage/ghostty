@@ -4,6 +4,7 @@ const args = @import("args.zig");
 const Action = @import("ghostty.zig").Action;
 const Config = @import("../config.zig").Config;
 const crash = @import("../crash/main.zig");
+const global = @import("../global.zig");
 
 pub const Options = struct {
     pub fn deinit(self: Options) void {
@@ -33,26 +34,44 @@ pub fn run(alloc_gpa: Allocator) !u8 {
     defer opts.deinit();
 
     {
-        var iter = try args.argsIterator(alloc_gpa);
+        var iter = try args.argsIterator(alloc_gpa, global.args());
         defer iter.deinit();
         try args.parse(Options, alloc_gpa, &opts, &iter);
     }
 
-    const crash_dir = try crash.defaultDir(alloc);
-    var reports = std.ArrayList(crash.Report).init(alloc);
+    var buffer: [1024]u8 = undefined;
+    var stdout_file: std.Io.File = .stdout();
+    var stdout_writer = stdout_file.writer(global.io(), &buffer);
+    const stdout = &stdout_writer.interface;
 
-    var it = try crash_dir.iterator();
-    while (try it.next()) |report| try reports.append(.{
+    var environ_map = try global.environMap();
+    defer environ_map.deinit();
+    const result = runInner(global.io(), alloc, &environ_map, &stdout_file, stdout);
+    stdout.flush() catch {};
+    return result;
+}
+
+fn runInner(
+    io: std.Io,
+    alloc: Allocator,
+    environ_map: *const std.process.Environ.Map,
+    stdout_file: *std.Io.File,
+    stdout: *std.Io.Writer,
+) !u8 {
+    const crash_dir = try crash.defaultDir(io, alloc, environ_map);
+    var reports: std.ArrayList(crash.Report) = .empty;
+    errdefer reports.deinit(alloc);
+
+    var it = try crash_dir.iterator(io);
+    while (try it.next(io)) |report| try reports.append(alloc, .{
         .name = try alloc.dupe(u8, report.name),
         .mtime = report.mtime,
     });
 
-    const stdout = std.io.getStdOut();
-
     // If we have no reports, then we're done. If we have a tty then we
     // print a message, otherwise we do nothing.
     if (reports.items.len == 0) {
-        if (std.posix.isatty(stdout.handle)) {
+        if (try stdout_file.isTty(global.io())) {
             try stdout.writeAll("No crash reports! 👻\n");
         }
         return 0;
@@ -60,16 +79,15 @@ pub fn run(alloc_gpa: Allocator) !u8 {
 
     std.mem.sort(crash.Report, reports.items, {}, lt);
 
-    const writer = stdout.writer();
     for (reports.items) |report| {
         var buf: [128]u8 = undefined;
-        const now = std.time.nanoTimestamp();
+        const now = std.Io.Timestamp.now(global.io(), .real).toNanoseconds();
         const diff = now - report.mtime;
         const since = if (diff <= 0) "now" else s: {
             const d = Config.Duration{ .duration = @intCast(diff) };
-            break :s try std.fmt.bufPrint(&buf, "{s} ago", .{d.round(std.time.ns_per_s)});
+            break :s try std.mem.print(&buf, "{f} ago", .{d.round(std.time.ns_per_s)});
         };
-        try writer.print("{s} ({s})\n", .{ report.name, since });
+        try stdout.print("{s} ({s})\n", .{ report.name, since });
     }
 
     return 0;

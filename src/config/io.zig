@@ -1,5 +1,5 @@
 const std = @import("std");
-const assert = std.debug.assert;
+const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
 const string = @import("string.zig");
@@ -44,15 +44,15 @@ pub const ReadableIO = union(enum) {
             // Invalid values in the tagged union are interpreted as
             // raw values. This lets users pass in simple string values
             // without needing to tag them.
-            error.InvalidValue => .{ .raw = try alloc.dupeZ(u8, input) },
+            error.InvalidValue => .{ .raw = try alloc.dupeSentinel(u8, input, 0) },
             else => return err,
         };
     }
 
     pub fn clone(self: Self, alloc: Allocator) Allocator.Error!Self {
         return switch (self) {
-            .raw => |v| .{ .raw = try alloc.dupeZ(u8, v) },
-            .path => |v| .{ .path = try alloc.dupeZ(u8, v) },
+            .raw => |v| .{ .raw = try alloc.dupeSentinel(u8, v, 0) },
+            .path => |v| .{ .path = try alloc.dupeSentinel(u8, v, 0) },
         };
     }
 
@@ -66,7 +66,7 @@ pub const ReadableIO = union(enum) {
         switch (self) {
             inline else => |v, tag| {
                 // Parsing can't fail because we validate it in parseCLI
-                const copied = try alloc.dupeZ(u8, v);
+                const copied = try alloc.dupeSentinel(u8, v, 0);
                 const parsed = string.parse(copied, v) catch unreachable;
                 assert(copied.ptr == parsed.ptr);
 
@@ -94,10 +94,9 @@ pub const ReadableIO = union(enum) {
         };
     }
 
-    pub fn formatEntry(self: Self, formatter: anytype) !void {
+    pub fn formatEntry(self: Self, formatter: formatterpkg.EntryFormatter) !void {
         var buf: [4096]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const writer = fbs.writer();
+        var writer: std.Io.Writer = .fixed(&buf);
         switch (self) {
             inline else => |v, tag| {
                 writer.writeAll(@tagName(tag)) catch return error.OutOfMemory;
@@ -106,10 +105,9 @@ pub const ReadableIO = union(enum) {
             },
         }
 
-        const written = fbs.getWritten();
         try formatter.formatEntry(
             []const u8,
-            written,
+            writer.buffered(),
         );
     }
 
@@ -144,13 +142,13 @@ pub const ReadableIO = union(enum) {
         defer arena.deinit();
         const alloc = arena.allocator();
 
-        var buf = std.ArrayList(u8).init(alloc);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
         defer buf.deinit();
 
         var v: Self = undefined;
         try v.parseCLI(alloc, "raw:foo");
-        try v.formatEntry(formatterpkg.entryFormatter("a", buf.writer()));
-        try std.testing.expectEqualSlices(u8, "a = raw:foo\n", buf.items);
+        try v.formatEntry(formatterpkg.entryFormatter("a", &buf.writer));
+        try std.testing.expectEqualSlices(u8, "a = raw:foo\n", buf.written());
     }
 };
 
@@ -158,7 +156,7 @@ pub const RepeatableReadableIO = struct {
     const Self = @This();
 
     // Allocator for the list is the arena for the parent config.
-    list: std.ArrayListUnmanaged(ReadableIO) = .{},
+    list: std.ArrayList(ReadableIO) = .empty,
 
     pub fn parseCLI(
         self: *Self,
@@ -180,7 +178,7 @@ pub const RepeatableReadableIO = struct {
 
     /// Deep copy of the struct. Required by Config.
     pub fn clone(self: *const Self, alloc: Allocator) Allocator.Error!Self {
-        var list = try std.ArrayListUnmanaged(ReadableIO).initCapacity(
+        var list = try std.ArrayList(ReadableIO).initCapacity(
             alloc,
             self.list.items.len,
         );
@@ -197,7 +195,7 @@ pub const RepeatableReadableIO = struct {
         self: *const Self,
         alloc: Allocator,
     ) Allocator.Error!Self {
-        var list = try std.ArrayListUnmanaged(ReadableIO).initCapacity(
+        var list = try std.ArrayList(ReadableIO).initCapacity(
             alloc,
             self.list.items.len,
         );
@@ -222,7 +220,7 @@ pub const RepeatableReadableIO = struct {
     /// Used by Formatter
     pub fn formatEntry(
         self: Self,
-        formatter: anytype,
+        formatter: formatterpkg.EntryFormatter,
     ) !void {
         if (self.list.items.len == 0) {
             try formatter.formatEntry(void, {});

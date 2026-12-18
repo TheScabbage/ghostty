@@ -15,8 +15,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-const z2d = @import("z2d");
-
 const common = @import("common.zig");
 const Thickness = common.Thickness;
 const Corner = common.Corner;
@@ -138,7 +136,7 @@ pub fn cornerTriangleShade(
     try canvas.fillPath(
         path.wrapped_path,
         .{},
-        @enumFromInt(@intFromEnum(shade)),
+        @fromBackingInt(@backingInt(shade)),
     );
 }
 

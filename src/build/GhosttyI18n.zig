@@ -18,23 +18,23 @@ update_step: *std.Build.Step,
 pub fn init(b: *std.Build, cfg: *const Config) !GhosttyI18n {
     _ = cfg;
 
-    var steps = std.ArrayList(*std.Build.Step).init(b.allocator);
-    defer steps.deinit();
+    var steps: std.ArrayList(*std.Build.Step) = .empty;
+    defer steps.deinit(b.allocator);
 
     inline for (locales) |locale| {
         // There is no encoding suffix in the LC_MESSAGES path on FreeBSD,
         // so we need to remove it from `locale` to have a correct destination string.
         // (/usr/local/share/locale/en_AU/LC_MESSAGES)
         const target_locale = comptime if (builtin.target.os.tag == .freebsd)
-            std.mem.trimRight(u8, locale, ".UTF-8")
+            std.mem.trimEnd(u8, locale, ".UTF-8")
         else
             locale;
 
         const msgfmt = b.addSystemCommand(&.{ "msgfmt", "-o", "-" });
         msgfmt.addFileArg(b.path("po/" ++ locale ++ ".po"));
 
-        try steps.append(&b.addInstallFile(
-            msgfmt.captureStdOut(),
+        try steps.append(b.allocator, &b.addInstallFile(
+            msgfmt.captureStdOut(.{}),
             std.fmt.comptimePrint(
                 "share/locale/{s}/LC_MESSAGES/{s}.mo",
                 .{ target_locale, domain },
@@ -45,7 +45,7 @@ pub fn init(b: *std.Build, cfg: *const Config) !GhosttyI18n {
     return .{
         .owner = b,
         .update_step = try createUpdateStep(b),
-        .steps = try steps.toOwnedSlice(),
+        .steps = try steps.toOwnedSlice(b.allocator),
     };
 }
 
@@ -65,15 +65,15 @@ fn createUpdateStep(b: *std.Build) !*std.Build.Step {
         "xgettext",
         "--language=C", // Silence the "unknown extension" errors
         "--from-code=UTF-8",
-        "--add-comments=Translators",
         "--keyword=_",
+        "--keyword=N_",
         "--keyword=C_:1c,2",
-        "--package-name=" ++ domain,
-        "--msgid-bugs-address=m@mitchellh.com",
-        "--copyright-holder=\"Mitchell Hashimoto, Ghostty contributors\"",
-        "-o",
-        "-",
+        "--add-comments=Translators",
     });
+
+    // Collect to intermediate .pot file
+    xgettext.addArg("-o");
+    const gtk_pot = xgettext.addOutputFileArg("gtk.pot");
 
     // Not cacheable due to the gresource files
     xgettext.has_side_effects = true;
@@ -98,21 +98,22 @@ fn createUpdateStep(b: *std.Build) !*std.Build.Step {
         // order. That will minimize code churn as directory walking is not
         // guaranteed to happen in any particular order.
 
-        var gtk_files: std.ArrayListUnmanaged([]const u8) = .empty;
+        var gtk_files: std.ArrayList([]const u8) = .empty;
         defer {
             for (gtk_files.items) |item| b.allocator.free(item);
             gtk_files.deinit(b.allocator);
         }
 
-        var gtk_dir = try b.build_root.handle.openDir(
+        var gtk_dir = try b.root.openDir(
+            b.graph.io,
             "src/apprt/gtk",
             .{ .iterate = true },
         );
-        defer gtk_dir.close();
+        defer gtk_dir.close(b.graph.io);
 
         var walk = try gtk_dir.walk(b.allocator);
         defer walk.deinit();
-        while (try walk.next()) |src| {
+        while (try walk.next(b.graph.io)) |src| {
             switch (src.kind) {
                 .file => if (!std.mem.endsWith(
                     u8,
@@ -149,17 +150,51 @@ fn createUpdateStep(b: *std.Build) !*std.Build.Step {
         }
     }
 
+    // For localization of command palette
+    const command_palette_path = "src/input/command.zig";
+    xgettext.addArg(command_palette_path);
+    xgettext.addFileInput(b.path(command_palette_path));
+
+    // Add support for localizing our `nautilus` integration
+    const xgettext_py = b.addSystemCommand(&.{
+        "xgettext",
+        "--language=Python",
+        "--from-code=UTF-8",
+        "--add-comments=Translators",
+    });
+
+    // Collect to intermediate .pot file
+    xgettext_py.addArg("-o");
+    const py_pot = xgettext_py.addOutputFileArg("py.pot");
+
+    const nautilus_script_path = "dist/linux/ghostty_nautilus.py";
+    xgettext_py.addArg(nautilus_script_path);
+    xgettext_py.addFileInput(b.path(nautilus_script_path));
+
+    // Merge pot files
+    const xgettext_merge = b.addSystemCommand(&.{
+        "xgettext",
+        "--package-name=" ++ domain,
+        "--msgid-bugs-address=m@mitchellh.com",
+        "--copyright-holder=\"Mitchell Hashimoto, Ghostty contributors\"",
+        "-o",
+        "-",
+    });
+    // py_pot needs to be first on merge order because of `xgettext` behavior around
+    // charset when merging the two `.pot` files
+    xgettext_merge.addFileArg(py_pot);
+    xgettext_merge.addFileArg(gtk_pot);
     const usf = b.addUpdateSourceFiles();
     usf.addCopyFileToSource(
-        xgettext.captureStdOut(),
+        xgettext_merge.captureStdOut(.{}),
         "po/" ++ domain ++ ".pot",
     );
 
     inline for (locales) |locale| {
         const msgmerge = b.addSystemCommand(&.{ "msgmerge", "--quiet", "--no-fuzzy-matching" });
         msgmerge.addFileArg(b.path("po/" ++ locale ++ ".po"));
-        msgmerge.addFileArg(xgettext.captureStdOut());
-        usf.addCopyFileToSource(msgmerge.captureStdOut(), "po/" ++ locale ++ ".po");
+        msgmerge.addFileArg(xgettext_merge.captureStdOut(.{}));
+        usf.addCopyFileToSource(msgmerge.captureStdOut(.{}), "po/" ++ locale ++ ".po");
     }
 
     return &usf.step;

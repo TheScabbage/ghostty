@@ -1,7 +1,6 @@
 const UnicodeTables = @This();
 
 const std = @import("std");
-const Config = @import("Config.zig");
 
 /// The exe.
 props_exe: *std.Build.Step.Compile,
@@ -11,37 +10,42 @@ symbols_exe: *std.Build.Step.Compile,
 props_output: std.Build.LazyPath,
 symbols_output: std.Build.LazyPath,
 
-pub fn init(b: *std.Build) !UnicodeTables {
+pub fn init(b: *std.Build, uucode_tables: std.Build.LazyPath) !UnicodeTables {
     const props_exe = b.addExecutable(.{
         .name = "props-unigen",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/unicode/props_ziglyph.zig"),
+            .root_source_file = b.path("src/unicode/props_uucode.zig"),
             .target = b.graph.host,
             .strip = false,
             .omit_frame_pointer = false,
             .unwind_tables = .sync,
         }),
+
+        // TODO: x86_64 self-hosted crashes
+        .use_llvm = true,
     });
 
     const symbols_exe = b.addExecutable(.{
         .name = "symbols-unigen",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/unicode/symbols_ziglyph.zig"),
+            .root_source_file = b.path("src/unicode/symbols_uucode.zig"),
             .target = b.graph.host,
             .strip = false,
             .omit_frame_pointer = false,
             .unwind_tables = .sync,
         }),
+
+        // TODO: x86_64 self-hosted crashes
+        .use_llvm = true,
     });
 
-    if (b.lazyDependency("ziglyph", .{
+    if (b.lazyDependency("uucode", .{
         .target = b.graph.host,
-    })) |ziglyph_dep| {
+        .tables_path = uucode_tables,
+        .build_config_path = b.path("src/build/uucode_config.zig"),
+    })) |dep| {
         inline for (&.{ props_exe, symbols_exe }) |exe| {
-            exe.root_module.addImport(
-                "ziglyph",
-                ziglyph_dep.module("ziglyph"),
-            );
+            exe.root_module.addImport("uucode", dep.module("uucode"));
         }
     }
 
@@ -50,8 +54,8 @@ pub fn init(b: *std.Build) !UnicodeTables {
 
     // Generated Zig files have to end with .zig
     const wf = b.addWriteFiles();
-    const props_output = wf.addCopyFile(props_run.captureStdOut(), "props.zig");
-    const symbols_output = wf.addCopyFile(symbols_run.captureStdOut(), "symbols.zig");
+    const props_output = wf.addCopyFile(props_run.captureStdOut(.{}), "props.zig");
+    const symbols_output = wf.addCopyFile(symbols_run.captureStdOut(.{}), "symbols.zig");
 
     return .{
         .props_exe = props_exe,

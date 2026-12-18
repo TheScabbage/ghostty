@@ -27,11 +27,11 @@ pub fn init(
     deps: Deps,
 ) !Ghostty {
     const xc_config = switch (config.optimize) {
-        .Debug => "Debug",
-        .ReleaseSafe,
-        .ReleaseSmall,
-        .ReleaseFast,
-        => "Release",
+        .debug => "Debug",
+        .safe,
+        .small,
+        .fast,
+        => "ReleaseLocal",
     };
 
     const xc_arch: ?[]const u8 = switch (deps.xcframework.target) {
@@ -41,28 +41,28 @@ pub fn init(
 
         // Native we need to override the architecture in the Xcode
         // project with the -arch flag.
-        .native => switch (builtin.cpu.arch) {
+        .native => switch (builtin.target.cpu.arch) {
             .aarch64 => "arm64",
             .x86_64 => "x86_64",
             else => @panic("unsupported macOS arch"),
         },
     };
 
-    const env = try std.process.getEnvMap(b.allocator);
+    const env = b.graph.environ_map;
     const app_path = b.fmt("macos/build/{s}/Ghostty.app", .{xc_config});
 
     // Our step to build the Ghostty macOS app.
     const build = build: {
         // External environment variables can mess up xcodebuild, so
         // we create a new empty environment.
-        const env_map = try b.allocator.create(std.process.EnvMap);
+        const env_map = try b.allocator.create(std.process.Environ.Map);
         env_map.* = .init(b.allocator);
         if (env.get("PATH")) |v| try env_map.put("PATH", v);
 
         const step = RunStep.create(b, "xcodebuild");
         step.has_side_effects = true;
         step.cwd = b.path("macos");
-        step.env_map = env_map;
+        step.environ_map = env_map;
         step.addArgs(&.{
             "xcodebuild",
             "-target",
@@ -91,19 +91,21 @@ pub fn init(
     };
 
     const xctest = xctest: {
-        const env_map = try b.allocator.create(std.process.EnvMap);
+        const env_map = try b.allocator.create(std.process.Environ.Map);
         env_map.* = .init(b.allocator);
         if (env.get("PATH")) |v| try env_map.put("PATH", v);
 
         const step = RunStep.create(b, "xcodebuild test");
         step.has_side_effects = true;
         step.cwd = b.path("macos");
-        step.env_map = env_map;
+        step.environ_map = env_map;
         step.addArgs(&.{
             "xcodebuild",
             "test",
             "-scheme",
             "Ghostty",
+            "-skip-testing",
+            "GhosttyUITests",
         });
         if (xc_arch) |arch| step.addArgs(&.{ "-arch", arch });
 
@@ -151,14 +153,11 @@ pub fn init(
 
         // This overrides our default behavior and forces logs to show
         // up on stderr (in addition to the centralized macOS log).
-        open.setEnvironmentVariable("GHOSTTY_LOG", "1");
+        open.setEnvironmentVariable("GHOSTTY_LOG", "stderr,macos");
 
         // Configure how we're launching
         open.setEnvironmentVariable("GHOSTTY_MAC_LAUNCH_SOURCE", "zig_run");
-
-        if (b.args) |args| {
-            open.addArgs(args);
-        }
+        open.addPassthruArgs();
 
         break :open open;
     };
@@ -170,7 +169,7 @@ pub fn init(
         const step = RunStep.create(b, "copy app bundle");
         step.addArgs(&.{ "cp", "-R" });
         step.addFileArg(b.path(app_path));
-        step.addArg(b.fmt("{s}", .{b.install_path}));
+        step.addDirectoryArg2(b.graph.path(.install_prefix, ""), .{});
         step.step.dependOn(&build.step);
         break :copy step;
     };

@@ -72,16 +72,19 @@ scrolling_region: ScrollingRegion,
 /// the scroll hot paths pay a single branch otherwise.
 scroll_events_enabled: bool = false,
 
-/// Scrolls of the active screen since the renderer last drained them,
-/// merged per region so a burst of scrolls between two frames becomes
-/// one entry.
+/// How far the content of each row of the active screen moved since the
+/// renderer last drained them, as runs of rows that moved together. Runs
+/// never overlap, and rows outside every run haven't moved. Each new
+/// scroll is composed row by row onto the runs, so a burst of scrolls
+/// between two frames, even of different regions, leaves only the net
+/// movement of every row.
 scroll_events: [8]ScrollEvent = undefined,
 scroll_events_len: u8 = 0,
 
 /// Set when the renderer must drop all running scroll animations instead
-/// of continuing them: more distinct regions scrolled than fit in
-/// `scroll_events`, or the screen contents were replaced (screen switch,
-/// resize, full reset, erase display).
+/// of continuing them: the runs no longer fit in `scroll_events`, a
+/// scroll covered only some of a run's columns, or the screen contents
+/// were replaced (screen switch, resize, full reset, erase display).
 scroll_events_reset: bool = false,
 
 /// The last reported pwd, if any.
@@ -275,27 +278,27 @@ pub const Dirty = packed struct {
 /// occurs. When scrolling the screen, only this viewport is scrolled.
 pub const ScrollingRegion = struct {
     // Top and bottom of the scroll region (0-indexed)
-    // Precondition: top < bottom
     top: size.CellCountInt,
     bottom: size.CellCountInt,
 
     // Left/right scroll regions.
-    // Precondition: right > left
-    // Precondition: right <= cols - 1
+    // Preconditions: right > left, right <= cols - 1
     left: size.CellCountInt,
     right: size.CellCountInt,
 };
 
-/// A scroll of a rectangular region of the active screen, recorded so
-/// the renderer can animate it. See `scroll_events`.
+/// Rows of the active screen whose content moved the same distance.
+/// See `scroll_events`.
 pub const ScrollEvent = struct {
-    /// Inclusive cell bounds of the region that moved (0-indexed).
+    /// Inclusive cell bounds of the rows that moved (0-indexed), where
+    /// they are now.
     top: size.CellCountInt,
     bottom: size.CellCountInt,
     left: size.CellCountInt,
     right: size.CellCountInt,
 
-    /// Rows the content moved. Positive is up (new lines enter at the
+    /// Rows the content moved.
+    /// Positive is up (new lines enter at the
     /// bottom), negative is down.
     rows: i32,
 
@@ -304,12 +307,24 @@ pub const ScrollEvent = struct {
         return @as(u32, self.bottom - self.top) + 1;
     }
 
-    /// True if both events cover the same cells.
-    pub fn sameRegion(self: ScrollEvent, other: ScrollEvent) bool {
-        return self.top == other.top and
-            self.bottom == other.bottom and
-            self.left == other.left and
-            self.right == other.right;
+    /// True if both events cover the same columns.
+    pub fn sameColumns(self: ScrollEvent, other: ScrollEvent) bool {
+        return self.left == other.left and self.right == other.right;
+    }
+
+    /// True if the events share at least one column.
+    pub fn overlapsColumns(self: ScrollEvent, other: ScrollEvent) bool {
+        return self.left <= other.right and other.left <= self.right;
+    }
+
+    /// True if the events share at least one row.
+    pub fn overlapsRows(self: ScrollEvent, other: ScrollEvent) bool {
+        return self.top <= other.bottom and other.top <= self.bottom;
+    }
+
+    /// True if `y` is one of the event's rows.
+    pub fn containsRow(self: ScrollEvent, y: i64) bool {
+        return self.top <= y and y <= self.bottom;
     }
 };
 
@@ -2601,6 +2616,7 @@ pub fn cursorUp(self: *Terminal, count_req: usize) void {
 
     // We can safely intCast below because of the min/max clamping we did above.
     self.screens.active.cursorUp(@intCast(count));
+    std.debug.assert(self.scrolling_region.top < self.scrolling_region.bottom);
 }
 
 /// Move the cursor down amount lines. If amount is greater than the maximum
@@ -2741,6 +2757,8 @@ pub fn cursorLeft(self: *Terminal, count_req: usize) void {
         self.screens.active.cursorAbsolute(right_margin, self.screens.active.cursor.y - 1);
         count -= 1;
     }
+
+    std.debug.assert(self.scrolling_region.top < self.scrolling_region.bottom);
 }
 
 /// Save cursor position and further state.
@@ -3074,26 +3092,174 @@ inline fn recordScroll(self: *Terminal, top: size.CellCountInt, rows: i32) void 
 }
 
 fn recordScrollSlow(self: *Terminal, event: ScrollEvent) void {
-    if (event.rows == 0) return;
-
     // When the viewport is scrolled back into history the visible rows
     // don't move, so there's nothing to animate.
     if (!self.screens.active.viewportIsBottom()) return;
+    self.addScrollEvent(event);
+}
 
-    for (self.scroll_events[0..self.scroll_events_len]) |*ev| {
-        if (ev.sameRegion(event)) {
-            ev.rows +|= event.rows;
-            return;
-        }
-    }
+/// Record that the viewport moved from `before`, its row offset into
+/// the screen (`PageList.Scrollbar.offset`), to where it is now. All the
+/// visible rows move.
+fn recordViewportScroll(self: *Terminal, before: usize) void {
+    const after = self.screens.active.pages.scrollbar().offset;
+    if (after == before) return;
 
-    if (self.scroll_events_len == self.scroll_events.len) {
-        self.scroll_events_reset = true;
+    // Moving the viewport down moves the content up.
+    const moved = @as(i64, @intCast(after)) - @as(i64, @intCast(before));
+    self.addScrollEvent(.{
+        .top = 0,
+        .bottom = self.rows - 1,
+        .left = 0,
+        .right = self.cols - 1,
+        .rows = std.math.lossyCast(i32, moved),
+    });
+}
+
+/// Compose a scroll of the visible rows onto `scroll_events`.
+fn addScrollEvent(self: *Terminal, event: ScrollEvent) void {
+    if (event.rows == 0) return;
+
+    var next: ScrollRuns = .{};
+    composeScroll(
+        self.scroll_events[0..self.scroll_events_len],
+        event,
+        &next,
+    ) catch {
+        self.resetScrollEvents();
+        return;
+    };
+
+    if (next.len > self.scroll_events.len) {
+        self.resetScrollEvents();
         return;
     }
 
-    self.scroll_events[self.scroll_events_len] = event;
-    self.scroll_events_len += 1;
+    @memcpy(self.scroll_events[0..next.len], next.slice());
+    self.scroll_events_len = @intCast(next.len);
+}
+
+/// Scratch space for composing a scroll onto `scroll_events`.
+const ScrollRuns = struct {
+    runs: [64]ScrollEvent = undefined,
+    len: usize = 0,
+
+    fn append(self: *ScrollRuns, run: ScrollEvent) error{Overflow}!void {
+        if (run.rows == 0 or run.top > run.bottom) return;
+        if (self.len == self.runs.len) return error.Overflow;
+        self.runs[self.len] = run;
+        self.len += 1;
+    }
+
+    fn slice(self: *const ScrollRuns) []const ScrollEvent {
+        return self.runs[0..self.len];
+    }
+
+    fn lessThan(_: void, a: ScrollEvent, b: ScrollEvent) bool {
+        if (a.left != b.left) return a.left < b.left;
+        if (a.right != b.right) return a.right < b.right;
+        return a.top < b.top;
+    }
+
+    /// Join neighbouring runs that moved the same distance.
+    fn merge(self: *ScrollRuns) void {
+        const runs = self.runs[0..self.len];
+        std.mem.sort(ScrollEvent, runs, {}, lessThan);
+
+        var len: usize = 0;
+        for (runs) |run| {
+            if (len > 0) {
+                const last = &runs[len - 1];
+                if (last.sameColumns(run) and
+                    last.rows == run.rows and
+                    @as(u32, last.bottom) + 1 == run.top)
+                {
+                    last.bottom = run.bottom;
+                    continue;
+                }
+            }
+            runs[len] = run;
+            len += 1;
+        }
+        self.len = len;
+    }
+};
+
+/// Compose a scroll of `event`'s region by `event.rows` onto `runs`, the
+/// net movement of each row so far, writing the new runs to `out`.
+///
+/// After the scroll, the content of row `y` of the region is what was at
+/// row `y + event.rows` before it, so it has moved `event.rows` plus
+/// however far that row had already moved. Rows that enter the region
+/// are new, and move with the row next to them so the content slides in
+/// together.
+///
+/// Fails with `error.Conflict` if a run shares rows with the region but
+/// covers different columns. Rows can't record a column split.
+fn composeScroll(
+    runs: []const ScrollEvent,
+    event: ScrollEvent,
+    out: *ScrollRuns,
+) error{ Conflict, Overflow }!void {
+    // The runs in the region's columns that it moves, as pieces of the
+    // region before the scroll. Gaps between them haven't moved.
+    var inside: ScrollRuns = .{};
+    for (runs) |run| {
+        if (!run.overlapsColumns(event) or !run.overlapsRows(event)) {
+            try out.append(run);
+            continue;
+        }
+        if (!run.sameColumns(event)) return error.Conflict;
+
+        // The part of the run outside the region stays put.
+        var above = run;
+        above.bottom = @min(run.bottom, event.top -| 1);
+        if (run.top < event.top) try out.append(above);
+        var below = run;
+        below.top = @max(run.top, event.bottom +| 1);
+        if (run.bottom > event.bottom) try out.append(below);
+
+        var piece = run;
+        piece.top = @max(run.top, event.top);
+        piece.bottom = @min(run.bottom, event.bottom);
+        try inside.append(piece);
+    }
+    std.mem.sort(ScrollEvent, inside.runs[0..inside.len], {}, ScrollRuns.lessThan);
+
+    // Every row of the region before the scroll belongs to one piece:
+    // a run, or a gap with no movement. Move each piece by the scroll.
+    var y: u32 = event.top;
+    var i: usize = 0;
+    while (y <= event.bottom) {
+        var piece = event;
+        piece.top = @intCast(y);
+        piece.rows = 0;
+        if (i < inside.len and inside.runs[i].top == y) {
+            piece = inside.runs[i];
+            i += 1;
+        } else {
+            piece.bottom = if (i < inside.len) inside.runs[i].top - 1 else event.bottom;
+        }
+        y = @as(u32, piece.bottom) + 1;
+
+        // Where the piece's rows are now. The pieces at the region's
+        // edges also take the rows that enter there.
+        var top: i64 = @as(i64, piece.top) - event.rows;
+        var bottom: i64 = @as(i64, piece.bottom) - event.rows;
+        if (piece.top == event.top) top = @min(top, event.top);
+        if (piece.bottom == event.bottom) bottom = @max(bottom, event.bottom);
+        top = @max(top, event.top);
+        bottom = @min(bottom, event.bottom);
+        if (top > bottom) continue;
+
+        var moved = event;
+        moved.top = @intCast(top);
+        moved.bottom = @intCast(bottom);
+        moved.rows = piece.rows +| event.rows;
+        try out.append(moved);
+    }
+
+    out.merge();
 }
 
 /// Drop pending scroll events and tell the renderer to drop any running
@@ -3152,6 +3318,7 @@ pub fn index(self: *Terminal) !void {
     };
 
     // Outside of the scroll region we move the cursor one line down.
+    std.debug.assert(self.scrolling_region.top < self.scrolling_region.bottom);
     if (screen.cursor.y < self.scrolling_region.top or
         screen.cursor.y > self.scrolling_region.bottom)
     {
@@ -3631,6 +3798,11 @@ pub const ScrollViewport = union(Tag) {
 
 /// Scroll the viewport of the terminal grid.
 pub fn scrollViewport(self: *Terminal, behavior: ScrollViewport) void {
+    const before = if (self.scroll_events_enabled)
+        self.screens.active.pages.scrollbar().offset
+    else
+        0;
+
     self.screens.active.scroll(switch (behavior) {
         .top => .{ .top = {} },
         .bottom => .{ .active = {} },
@@ -3638,6 +3810,8 @@ pub fn scrollViewport(self: *Terminal, behavior: ScrollViewport) void {
         .row => |row| .{ .row = row },
         .delta_prompt => |delta| .{ .delta_prompt = delta },
     });
+
+    if (self.scroll_events_enabled) self.recordViewportScroll(before);
 }
 
 /// Return the current compression activity value.
@@ -20747,8 +20921,90 @@ test "Terminal: scroll events merge per region" {
     try testing.expectEqual(@as(i32, 3), t.scroll_events[0].rows);
 
     t.insertLines(3);
+    try testing.expectEqual(@as(u8, 0), t.scroll_events_len);
+}
+
+test "Terminal: scrolls of overlapping regions compose per row" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    // The whole screen moves up one, then rows 5 and below one more.
+    t.setCursorPos(1, 1);
+    t.deleteLines(1);
+    t.setCursorPos(6, 1);
+    t.deleteLines(1);
+
+    try testing.expectEqual(@as(u8, 2), t.scroll_events_len);
+    const above = t.scroll_events[0];
+    try testing.expectEqual(@as(size.CellCountInt, 0), above.top);
+    try testing.expectEqual(@as(size.CellCountInt, 4), above.bottom);
+    try testing.expectEqual(@as(i32, 1), above.rows);
+    const below = t.scroll_events[1];
+    try testing.expectEqual(@as(size.CellCountInt, 5), below.top);
+    try testing.expectEqual(@as(size.CellCountInt, 9), below.bottom);
+    try testing.expectEqual(@as(i32, 2), below.rows);
+}
+
+test "Terminal: scrolling part of a region back cancels per row" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    // The whole screen moves up one, then the top five rows move back
+    // down, so only rows 5 and below moved.
+    t.setCursorPos(1, 1);
+    t.deleteLines(1);
+    t.setTopAndBottomMargin(1, 5);
+    t.setCursorPos(1, 1);
+    t.insertLines(1);
+
     try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
-    try testing.expectEqual(@as(i32, 0), t.scroll_events[0].rows);
+    const ev = t.scroll_events[0];
+    try testing.expectEqual(@as(size.CellCountInt, 5), ev.top);
+    try testing.expectEqual(@as(size.CellCountInt, 9), ev.bottom);
+    try testing.expectEqual(@as(i32, 1), ev.rows);
+}
+
+test "Terminal: rows entering a scroll move with their neighbours" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    // Rows 0-4 move down two, then rows 3-9 move up one. Rows 3 and 4
+    // came from rows 4 and 5, which had moved 2 and 0.
+    t.setTopAndBottomMargin(1, 5);
+    t.setCursorPos(1, 1);
+    t.insertLines(2);
+    t.setTopAndBottomMargin(4, 10);
+    t.setCursorPos(4, 1);
+    t.deleteLines(1);
+
+    try testing.expectEqual(@as(u8, 3), t.scroll_events_len);
+    const expected = [_][3]i32{ .{ 0, 2, -2 }, .{ 3, 3, -1 }, .{ 4, 9, 1 } };
+    for (expected, t.scroll_events[0..3]) |e, ev| {
+        try testing.expectEqual(e[0], ev.top);
+        try testing.expectEqual(e[1], ev.bottom);
+        try testing.expectEqual(e[2], ev.rows);
+    }
+}
+
+test "Terminal: scroll over some of a run's columns resets" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 10, .cols = 10 });
+    defer t.deinit(alloc);
+    t.scroll_events_enabled = true;
+
+    try t.scrollUp(1);
+    t.modes.set(.enable_left_and_right_margin, true);
+    t.setLeftAndRightMargin(3, 6);
+    try t.scrollUp(1);
+
+    try testing.expectEqual(@as(u8, 0), t.scroll_events_len);
+    try testing.expect(t.scroll_events_reset);
 }
 
 test "Terminal: scrollUp and scrollDown record the scroll region once" {
@@ -20855,15 +21111,55 @@ test "Terminal: reverseIndex on the top margin records a scroll down" {
     try testing.expectEqual(@as(size.CellCountInt, 5), ev.bottom);
 }
 
-test "Terminal: no scroll event while the viewport is scrolled back" {
+test "Terminal: scrolling the viewport records a full screen scroll" {
     const alloc = testing.allocator;
     var t = try init(testing.io, alloc, .{ .rows = 5, .cols = 5 });
     defer t.deinit(alloc);
 
     for (0..10) |_| try t.linefeed();
     t.scroll_events_enabled = true;
+
+    // Up into history moves the content down.
+    t.scrollViewport(.{ .delta = -2 });
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    const ev = t.scroll_events[0];
+    try testing.expectEqual(@as(i32, -2), ev.rows);
+    try testing.expectEqual(@as(size.CellCountInt, 0), ev.top);
+    try testing.expectEqual(@as(size.CellCountInt, 4), ev.bottom);
+    try testing.expectEqual(@as(size.CellCountInt, 0), ev.left);
+    try testing.expectEqual(@as(size.CellCountInt, 4), ev.right);
+
+    // Back to the bottom cancels it out.
+    t.scrollViewport(.bottom);
+    try testing.expectEqual(@as(u8, 0), t.scroll_events_len);
+}
+
+test "Terminal: scrolling the viewport past the top records what moved" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 5, .cols = 5 });
+    defer t.deinit(alloc);
+
+    for (0..6) |_| try t.linefeed();
+    t.scroll_events_enabled = true;
+
+    // Only two rows of history.
+    t.scrollViewport(.{ .delta = -10 });
+    try testing.expectEqual(@as(u8, 1), t.scroll_events_len);
+    try testing.expectEqual(@as(i32, -2), t.scroll_events[0].rows);
+
+    t.scrollViewport(.{ .delta = -1 });
+    try testing.expectEqual(@as(i32, -2), t.scroll_events[0].rows);
+}
+
+test "Terminal: no scroll event while the viewport is scrolled back" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .rows = 5, .cols = 5 });
+    defer t.deinit(alloc);
+
+    for (0..10) |_| try t.linefeed();
     t.scrollViewport(.{ .delta = -1 });
     try testing.expect(!t.screens.active.viewportIsBottom());
+    t.scroll_events_enabled = true;
 
     try t.linefeed();
     try testing.expectEqual(@as(u8, 0), t.scroll_events_len);
@@ -20901,10 +21197,16 @@ test "Terminal: too many scroll regions sets reset" {
     defer t.deinit(alloc);
     t.scroll_events_enabled = true;
 
-    for (0..t.scroll_events.len + 1) |i| {
+    // Each delete splits the rows below it off into a run of their own.
+    for (0..t.scroll_events.len) |i| {
         t.setCursorPos(i + 1, 1);
         t.deleteLines(1);
     }
     try testing.expectEqual(@as(u8, t.scroll_events.len), t.scroll_events_len);
+    try testing.expect(!t.scroll_events_reset);
+
+    t.setCursorPos(t.scroll_events.len + 1, 1);
+    t.deleteLines(1);
+    try testing.expectEqual(@as(u8, 0), t.scroll_events_len);
     try testing.expect(t.scroll_events_reset);
 }

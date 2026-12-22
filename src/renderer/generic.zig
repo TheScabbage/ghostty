@@ -862,6 +862,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             if (self.overlay) |*overlay| overlay.deinit(self.alloc);
             self.terminal_state.deinit(self.alloc);
+            self.scroll_anim.deinit(self.alloc);
             if (self.search_selected_match) |*m| m.arena.deinit();
             if (self.search_matches) |*m| m.arena.deinit();
 
@@ -1457,12 +1458,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     return;
                 }
 
-                // Scrolls since the last frame, for smooth scrolling. Only
-                // custom shaders consume them, so the terminal skips
-                // recording them otherwise.
-                state.terminal.scroll_events_enabled = self.has_custom_shaders;
-                const scroll_events: ScrollAnim.Pending = .drain(state.terminal);
-
                 // If scroll-to-bottom on output is enabled, check if the final line
                 // changed by comparing the bottom-right pin. If the node pointer or
                 // y offset changed, new content was added to the screen.
@@ -1482,6 +1477,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     // Scroll
                     state.terminal.scrollViewport(.bottom);
                 }
+
+                // Scrolls since the last frame, for smooth scrolling. Only
+                // custom shaders consume them, so the terminal skips
+                // recording them otherwise. This comes after the scroll to
+                // the bottom above so that it animates with this frame.
+                state.terminal.scroll_events_enabled = self.has_custom_shaders;
+                const scroll_events: ScrollAnim.Pending = .drain(state.terminal);
 
                 // Advance any running Kitty graphics animations to the
                 // frame due now, and remember when the next frame is
@@ -1603,6 +1605,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // within it. This must be done before anything reads the
             // render state (e.g. rebuildCells).
             self.terminal_state.endUpdate();
+
+            // Drop the rows of this frame's scrolls that the app repainted
+            // where they were, so they don't animate.
+            if (self.has_custom_shaders) {
+                self.scroll_anim.refine(
+                    self.alloc,
+                    &critical.scroll_events,
+                    &self.terminal_state,
+                );
+            } else self.scroll_anim.forgetRows();
 
             // Outside the critical area we can update our links to contain
             // our regex results.

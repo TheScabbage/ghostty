@@ -673,7 +673,7 @@ pub fn jumpToPrompt(self: *Termio, delta: isize) !void {
     {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
-        self.terminal.screens.active.scroll(.{ .delta_prompt = delta });
+        self.terminal.scrollViewport(.{ .delta_prompt = delta });
     }
 
     try self.renderer_wakeup.notify();

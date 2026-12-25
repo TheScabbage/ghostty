@@ -240,13 +240,15 @@ fn isBlank(key: u32) bool {
 /// Text that popped in starts at 0, and the rest carries the progress of
 /// the cell it came from. Returns how many cells are fading.
 ///
-/// Text in a scroll that animates slides into place, so it never starts a
+/// Text in a scroll slides into place, so it never starts a
 /// fade, even where it's new. Elsewhere, text counts as moved, not new, if
 /// it matches the last frame's text at the cell it came from, at the same
 /// cell, or a few cells to either side in the row it came from.
 ///
 /// If more than half the screen appeared at once, nothing fades: that's a
-/// full redraw or fast output, which would only flicker.
+/// full redraw, which would only flicker. The same goes for a redraw that
+/// replaces more than half the text on a screen with less of it, such as an
+/// app that pages by repainting.
 fn carry(
     cols: usize,
     events: []const ScrollEvent,
@@ -257,6 +259,17 @@ fn carry(
 ) usize {
     const rows = after.len / cols;
     var count: usize = 0;
+
+    // Cells with text in each frame, and how many changed what they had.
+    var text_before: usize = 0;
+    var text_after: usize = 0;
+    var replaced: usize = 0;
+    for (before, after) |b, a| {
+        if (!isBlank(a)) text_after += 1;
+        if (isBlank(b)) continue;
+        text_before += 1;
+        if (a != b) replaced += 1;
+    }
 
     for (0..rows) |y| {
         // The runs that moved this row. Runs don't overlap, so each cell
@@ -296,7 +309,8 @@ fn carry(
         }
     }
 
-    const too_many = count * 2 > after.len;
+    const too_many = count * 2 > after.len or
+        (count * 2 > text_after and replaced * 2 > text_before);
     var fading: usize = 0;
     for (out, after, 0..) |*p, key, i| {
         if (p.* == appeared) p.* = if (too_many) 1 else 0;
@@ -315,7 +329,7 @@ const Source = struct {
     /// outside the scroll.
     row: ?usize,
 
-    /// The cell is in a scroll that animates.
+    /// The cell is in a scroll, which animates.
     slid: bool,
 };
 
@@ -325,7 +339,7 @@ fn source(events: []const ScrollEvent, rows: usize, x: usize, y: usize) Source {
         const sy = @as(i64, @intCast(y)) + e.rows;
         return .{
             .row = if (!e.containsRow(sy) or sy >= rows) null else @intCast(sy),
-            .slid = !ScrollAnim.snaps(e),
+            .slid = true,
         };
     }
     return .{ .row = y, .slid = false };
@@ -412,27 +426,41 @@ test "carry leaves text that slides in with a scroll" {
     try testing.expectEqual(@as(usize, 0), carry(5, &.{testEvent(0, 2, 1)}, &before, &after, &progress, &out));
 }
 
-test "carry fades text that pops in with a scroll too big to animate" {
+test "carry leaves text that slides in with a jump of many pages" {
     const before = testKeys("aaaa " ++ "bbbb " ++ "cccc ");
-    const after = testKeys("cccc " ++ "dd   " ++ "     ");
+    const after = testKeys("xx   " ++ "yy   " ++ "zz   ");
     const progress: [15]f32 = @splat(1);
     var out: [15]f32 = undefined;
 
-    try testing.expectEqual(@as(usize, 2), carry(5, &.{testEvent(0, 2, 2)}, &before, &after, &progress, &out));
-    try testing.expectEqual(@as(f32, 1), out[0]);
-    try testing.expectEqual(@as(f32, 0), out[5]);
-    try testing.expectEqual(@as(f32, 0), out[6]);
+    try testing.expectEqual(@as(usize, 0), carry(5, &.{testEvent(0, 2, 500)}, &before, &after, &progress, &out));
+}
+
+test "carry fades nothing when a sparse screen is repainted" {
+    const before = testKeys("abc       " ++ "de        " ++ "1         ");
+    const after = testKeys("vwx       " ++ "yz        " ++ "1         ");
+    const progress: [30]f32 = @splat(1);
+    var out: [30]f32 = undefined;
+
+    try testing.expectEqual(@as(usize, 0), carry(10, &.{}, &before, &after, &progress, &out));
+}
+
+test "carry fades output on a mostly empty screen" {
+    const before = testKeys("$         " ++ "          " ++ "          ");
+    const after = testKeys("$         " ++ "abcd      " ++ "          ");
+    const progress: [30]f32 = @splat(1);
+    var out: [30]f32 = undefined;
+
+    try testing.expectEqual(@as(usize, 4), carry(10, &.{}, &before, &after, &progress, &out));
 }
 
 test "carry leaves text that matches the same cell before" {
-    // Relative line numbers stay with the screen row while the lines
-    // scroll under them, here in a scroll too big to animate.
+    // A line repainted next to a line number that stays the same.
     const before = testKeys("1aaa " ++ "0bbb " ++ "1ccc " ++ "2ddd ");
-    const after = testKeys("1ddd " ++ "0eee " ++ "1fff " ++ "2ggg ");
+    const after = testKeys("1aaa " ++ "0eee " ++ "1ccc " ++ "2ddd ");
     const progress: [20]f32 = @splat(1);
     var out: [20]f32 = undefined;
 
-    _ = carry(5, &.{testEvent(0, 3, 3)}, &before, &after, &progress, &out);
+    _ = carry(5, &.{}, &before, &after, &progress, &out);
     for (out[0..5]) |p| try testing.expectEqual(@as(f32, 1), p);
     try testing.expectEqual(@as(f32, 1), out[5]);
     try testing.expectEqual(@as(f32, 0), out[6]);

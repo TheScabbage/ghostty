@@ -9,6 +9,11 @@
 //! pulls every offset back to zero, and the offsets are handed to custom
 //! shaders as uniforms so a shader can draw the frame displaced by them.
 //!
+//! An offset is never more than its region's height, so a jump of any size
+//! slides in as one page. The renderer keeps the page of content that
+//! scrolled out of each region in a texture for the shader to fill the gap
+//! with. `capture` tracks how much of that page is known.
+//!
 //! The state lives here rather than in the shader because custom shaders
 //! keep nothing between frames.
 const ScrollAnim = @This();
@@ -58,7 +63,31 @@ pub const Region = struct {
     /// moving integrates nothing, so the first frame drawn shows the
     /// content where it was before the scroll.
     fresh: bool = true,
+
+    /// Rows the content moved since the last drawn frame.
+    moved: i32 = 0,
+
+    /// Set by `capture`: pixels the content moved in the frame being drawn,
+    /// at most the region's height.
+    shift: f32 = 0,
+
+    /// Pixels of content known past the region's edge, for the shader to
+    /// draw in the gap. Positive is content above the region, negative is
+    /// content below it. Only holds while the region has `history_cells`.
+    history: f32 = 0,
+    history_cells: ?ScrollEvent = null,
+
+    /// Pixels of the gap at the region's edge that no known content fills.
+    fn unknownGap(self: *const Region) f32 {
+        const known = if (self.offset > 0) self.history else -self.history;
+        return @abs(self.offset) - @max(0, known);
+    }
 };
+
+/// Whether two events cover the same cells.
+fn sameCells(a: ScrollEvent, b: ScrollEvent) bool {
+    return a.sameColumns(b) and a.top == b.top and a.bottom == b.bottom;
+}
 
 /// Pending scroll events copied out of the terminal.
 pub const Pending = struct {
@@ -96,6 +125,10 @@ pub const Pending = struct {
 regions: [max_regions]Region = undefined,
 len: usize = 0,
 
+/// The last drawn frame shows something other than what the next one
+/// scrolls, such as another screen, so `capture` can't use it.
+frame_stale: bool = false,
+
 /// A hash of the text of each viewport row in the last frame, for
 /// `refine`. Empty when unknown.
 row_hashes: std.ArrayList(u64) = .empty,
@@ -126,6 +159,7 @@ pub fn isAnimating(self: *const ScrollAnim) bool {
 /// Drop every running animation, snapping content to its real position.
 pub fn reset(self: *ScrollAnim) void {
     self.len = 0;
+    self.frame_stale = true;
 }
 
 /// Forget the last frame's rows. Call this on frames that don't call
@@ -321,9 +355,11 @@ const Regions = struct {
                     @as(u32, last.cells.bottom) + 1 == r.cells.top and
                     last.offset == r.offset and
                     last.velocity == r.velocity and
-                    last.fresh == r.fresh)
+                    last.fresh == r.fresh and
+                    last.moved == r.moved)
                 {
                     last.cells.bottom = r.cells.bottom;
+                    last.history_cells = null;
                     continue;
                 }
             }
@@ -359,16 +395,12 @@ fn keepUnmoved(out: *Regions, r: Region, events: []const ScrollEvent) void {
     }
 }
 
-/// Whether `event` snaps into place instead of animating: more than half
-/// its rows moved in one frame. Fast output like `cat big.log` would
-/// otherwise hold the region at a permanent offset with a blank band.
-pub fn snaps(event: ScrollEvent) bool {
-    return @as(u64, @abs(event.rows)) * 2 > event.height();
-}
-
 /// Append the regions for the rows of `event`.
+///
+/// Offsets stop at the region's height. Fast output like `cat big.log`
+/// holds the offset there, which shows each frame one frame late, and once
+/// it stops the last page slides in.
 fn addMoved(self: *const ScrollAnim, out: *Regions, event: ScrollEvent, cell_height: f32) void {
-    if (snaps(event)) return;
     const height = event.height();
 
     const height_px = @as(f32, @floatFromInt(height)) * cell_height;
@@ -392,10 +424,12 @@ fn addMoved(self: *const ScrollAnim, out: *Regions, event: ScrollEvent, cell_hei
         // `fresh` alone, so key repeat produces one continuous motion
         // instead of restarting or pausing for a frame.
         const offset = std.math.clamp(from.offset + moved_px, -height_px, height_px);
+        const moved = from.moved +| event.rows;
         if (y > event.top and
             (offset != run.offset or
                 from.velocity != run.velocity or
-                from.fresh != run.fresh))
+                from.fresh != run.fresh or
+                moved != run.moved))
         {
             run.cells.bottom = @intCast(y - 1);
             out.append(run);
@@ -404,10 +438,66 @@ fn addMoved(self: *const ScrollAnim, out: *Regions, event: ScrollEvent, cell_hei
         run.offset = offset;
         run.velocity = from.velocity;
         run.fresh = from.fresh;
+        run.moved = moved;
+        run.history = from.history;
+        run.history_cells = from.history_cells;
     }
 
     run.cells.bottom = event.bottom;
     out.append(run);
+}
+
+/// Work out what's known past each region's edge in the frame about to be
+/// drawn. Call this once per drawn frame, before `step`.
+///
+/// `frame_known` is whether the renderer still has the last frame it drew.
+/// Returns whether the content of any region moved, in which case the
+/// renderer must update its page of scrolled out content (see
+/// `shaders/scroll_history.glsl`).
+///
+/// A region that would mostly show a gap with nothing to fill it snaps
+/// into place.
+pub fn capture(self: *ScrollAnim, cell_height: f32, frame_known: bool) bool {
+    const usable = frame_known and !self.frame_stale;
+    self.frame_stale = false;
+
+    var shifted = false;
+    var i: usize = 0;
+    while (i < self.len) {
+        const r = &self.regions[i];
+        const height = @as(f32, @floatFromInt(r.cells.height())) * cell_height;
+        const moved = @as(f32, @floatFromInt(r.moved)) * cell_height;
+        const known = if (r.history_cells) |cells| sameCells(cells, r.cells) else false;
+
+        r.moved = 0;
+        r.shift = if (usable) std.math.clamp(moved, -height, height) else 0;
+        r.history = if (usable)
+            nextHistory(if (known) r.history else 0, r.shift, r.offset, height)
+        else
+            0;
+        r.history_cells = r.cells;
+
+        if (r.unknownGap() * 2 > height) {
+            self.remove(i);
+            continue;
+        }
+        if (r.shift != 0) shifted = true;
+        i += 1;
+    }
+
+    return shifted;
+}
+
+/// `Region.history` after the content moves by `shift` pixels. The last
+/// frame and the history before the move sit next to each other, so what
+/// leaves the region joins the history on that side.
+fn nextHistory(history: f32, shift: f32, offset: f32, height: f32) f32 {
+    if (shift == 0) return history;
+    const above = if (offset != 0) offset > 0 else shift > 0;
+    return if (above)
+        std.math.clamp(@max(0, history) + shift, 0, height)
+    else
+        -std.math.clamp(@max(0, -history) - shift, 0, height);
 }
 
 fn criticalAcceleration(k: f32) f32 {
@@ -505,16 +595,99 @@ test "apply keeps running rows that a later scroll didn't move" {
     try testing.expect(!below.fresh);
 }
 
-test "apply snaps when more than half the region moves at once" {
+test "apply caps a big jump at one page" {
     var anim: ScrollAnim = .{};
-    testPush(&anim, testEvent(0, 9, 1), 10);
+    testPush(&anim, testEvent(0, 9, 5000), 10);
     try testing.expectEqual(@as(usize, 1), anim.len);
+    try testing.expectEqual(@as(f32, 100), anim.regions[0].offset);
 
-    testPush(&anim, testEvent(0, 9, 6), 10);
+    anim.reset();
+    testPush(&anim, testEvent(0, 9, -5000), 10);
+    try testing.expectEqual(@as(usize, 1), anim.len);
+    try testing.expectEqual(@as(f32, -100), anim.regions[0].offset);
+}
+
+test "capture knows the whole page after a big jump" {
+    var anim: ScrollAnim = .{};
+    testPush(&anim, testEvent(0, 9, 5000), 10);
+    try testing.expect(anim.capture(10, true));
+    try testing.expectEqual(@as(f32, 100), anim.regions[0].shift);
+    try testing.expectEqual(@as(f32, 100), anim.regions[0].history);
+
+    // Nothing moved since, so the page stays as it is.
+    try testing.expect(!anim.capture(10, true));
+    try testing.expectEqual(@as(f32, 0), anim.regions[0].shift);
+    try testing.expectEqual(@as(f32, 100), anim.regions[0].history);
+}
+
+test "capture adds up scrolls since the last drawn frame" {
+    var anim: ScrollAnim = .{};
+    testPush(&anim, testEvent(0, 9, 2), 10);
+    testPush(&anim, testEvent(0, 9, 1), 10);
+    try testing.expect(anim.capture(10, true));
+    try testing.expectEqual(@as(f32, 30), anim.regions[0].shift);
+    try testing.expectEqual(@as(f32, 30), anim.regions[0].history);
+
+    testPush(&anim, testEvent(0, 9, 2), 10);
+    try testing.expect(anim.capture(10, true));
+    try testing.expectEqual(@as(f32, 20), anim.regions[0].shift);
+    try testing.expectEqual(@as(f32, 50), anim.regions[0].history);
+}
+
+test "capture always fills the gap when the direction changes" {
+    var anim: ScrollAnim = .{};
+    for ([_]i32{ 10, -10, 3, -1, -7, 10, 10, -4 }) |rows| {
+        testPush(&anim, testEvent(0, 9, rows), 10);
+        _ = anim.capture(10, true);
+        try testing.expectEqual(@as(usize, 1), anim.len);
+        try testing.expect(anim.regions[0].unknownGap() <= 0);
+    }
+}
+
+test "capture snaps a big jump when the last frame is unusable" {
+    var anim: ScrollAnim = .{};
+    testPush(&anim, testEvent(0, 9, 10), 10);
+    try testing.expect(!anim.capture(10, false));
     try testing.expectEqual(@as(usize, 0), anim.len);
 
-    testPush(&anim, testEvent(0, 9, -6), 10);
+    // The last frame shows another screen.
+    anim.reset();
+    testPush(&anim, testEvent(0, 9, 10), 10);
+    try testing.expect(!anim.capture(10, true));
     try testing.expectEqual(@as(usize, 0), anim.len);
+
+    // Small scrolls still slide.
+    testPush(&anim, testEvent(0, 9, 1), 10);
+    try testing.expect(!anim.capture(10, false));
+    try testing.expectEqual(@as(usize, 1), anim.len);
+}
+
+test "capture forgets history of a region whose cells changed" {
+    var anim: ScrollAnim = .{};
+    testPush(&anim, testEvent(0, 9, 4), 10);
+    _ = anim.capture(10, true);
+
+    testPush(&anim, testEvent(0, 8, 1), 10);
+    _ = anim.capture(10, true);
+    try testing.expectEqual(@as(u16, 8), anim.regions[0].cells.bottom);
+    try testing.expectEqual(@as(f32, 50), anim.regions[0].offset);
+    try testing.expectEqual(@as(f32, 10), anim.regions[0].history);
+}
+
+test "repeated page jumps hold the offset at one page, then settle" {
+    var anim: ScrollAnim = .{};
+    for (0..50) |_| {
+        testPush(&anim, testEvent(0, 39, 500), 20);
+        _ = anim.capture(20, true);
+        try testing.expectEqual(@as(usize, 1), anim.len);
+        try testing.expectEqual(@as(f32, 800), anim.regions[0].offset);
+        try testing.expectEqual(@as(f32, 800), anim.regions[0].history);
+        _ = anim.step(1.0 / 60.0);
+    }
+
+    var frames: usize = 0;
+    while (anim.step(1.0 / 60.0)) frames += 1;
+    try testing.expect(frames > 5 and frames < 60);
 }
 
 test "apply clamps the offset to the region height" {

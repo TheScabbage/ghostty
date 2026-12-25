@@ -52,8 +52,10 @@ layout(binding = 1) uniform sampler2D iChannel1;
 // faded in. Its size is iChannelResolution[2].
 layout(binding = 2) uniform sampler2D iChannel2;
 
-// This is unused currently by Ghostty:
-// layout(binding = 3) uniform sampler2D iChannel3;
+// The page of content that scrolled out of each scroll region, stored at
+// the region's own position. iScrollOffset[i].y says how much of it is
+// known and which edge it's past.
+layout(binding = 3) uniform sampler2D iChannel3;
 
 layout(location = 0) in vec4 gl_FragCoord;
 layout(location = 0) out vec4 _fragColor;

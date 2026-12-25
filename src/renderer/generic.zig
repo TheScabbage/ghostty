@@ -326,6 +326,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             /// frame state struct so we can start working on a new frame.
             frame_sema: std.Io.Semaphore = .{ .permits = buf_count },
 
+            /// What custom shaders draw in the gaps smooth scrolling
+            /// leaves. Null if we have no custom shaders. Frames share it
+            /// because each one reads what the last one drew.
+            scroll_history: ?ScrollHistory = null,
+
             pub fn init(api: GraphicsAPI, custom_shaders: bool) !SwapChain {
                 var result: SwapChain = .{ .frames = undefined };
 
@@ -344,6 +349,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     global.io(),
                 );
                 for (&self.frames) |*frame| frame.deinit();
+                if (self.scroll_history) |*history| history.deinit();
             }
 
             /// Get the next frame state to draw to. This will wait on the
@@ -488,6 +494,61 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 const target = try api.initTarget(width, height);
                 self.target.deinit();
                 self.target = target;
+            }
+        };
+
+        /// The last frame drawn and the page of content that scrolled out of
+        /// each scroll region. Everything here is only touched by the GPU,
+        /// which runs frames in order, so frames in flight can share it.
+        const ScrollHistory = struct {
+            /// The terminal contents before custom shaders: the frame being
+            /// drawn, then the one before it.
+            frames: [2]Texture,
+
+            /// The current page (iChannel3), then the one to draw the next
+            /// into. See `shaders/scroll_history.glsl`.
+            pages: [2]Texture,
+
+            /// Whether `frames[1]` has been drawn.
+            has_last_frame: bool = false,
+
+            /// See property of same name on Renderer for explanation.
+            target_config_modified: usize,
+
+            fn init(
+                api: GraphicsAPI,
+                width: usize,
+                height: usize,
+                target_config_modified: usize,
+            ) !ScrollHistory {
+                var textures: [4]Texture = undefined;
+                var len: usize = 0;
+                errdefer for (textures[0..len]) |texture| texture.deinit();
+                while (len < textures.len) : (len += 1) {
+                    textures[len] = try Texture.init(
+                        api.textureOptions(),
+                        width,
+                        height,
+                        null,
+                    );
+                }
+
+                return .{
+                    .frames = textures[0..2].*,
+                    .pages = textures[2..4].*,
+                    .target_config_modified = target_config_modified,
+                };
+            }
+
+            fn deinit(self: *ScrollHistory) void {
+                for (self.frames) |texture| texture.deinit();
+                for (self.pages) |texture| texture.deinit();
+            }
+
+            /// Call this once a frame is drawn.
+            fn frameDrawn(self: *ScrollHistory) void {
+                std.mem.swap(Texture, &self.frames[0], &self.frames[1]);
+                self.has_last_frame = true;
             }
         };
 
@@ -983,9 +1044,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             const has_custom_shaders = custom_shaders.len > 0;
 
+            // Our own shader that keeps scrolled out content goes first.
+            // `drawFrame` runs it separately from the rest.
+            const post_shaders: []const [:0]const u8 = if (has_custom_shaders)
+                try std.mem.concat(arena_alloc, [:0]const u8, &.{
+                    &.{try shadertoy.loadScrollHistory(
+                        arena_alloc,
+                        GraphicsAPI.custom_shader_target,
+                    )},
+                    custom_shaders,
+                })
+            else
+                &.{};
+
             var shaders = try self.api.initShaders(
                 self.alloc,
-                custom_shaders,
+                post_shaders,
             );
             errdefer shaders.deinit(self.alloc);
 
@@ -2008,6 +2082,36 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 frame.target_config_modified = self.target_config_modified;
             }
 
+            // The same goes for the scrolled out content, which starts over.
+            if (swap_chain.scroll_history) |*history| {
+                if (!self.has_custom_shaders or
+                    history.frames[0].width != self.size.screen.width or
+                    history.frames[0].height != self.size.screen.height or
+                    history.target_config_modified != self.target_config_modified)
+                {
+                    history.deinit();
+                    swap_chain.scroll_history = null;
+                }
+            }
+            if (self.has_custom_shaders and swap_chain.scroll_history == null) {
+                swap_chain.scroll_history = try .init(
+                    self.api,
+                    self.size.screen.width,
+                    self.size.screen.height,
+                    self.target_config_modified,
+                );
+            }
+
+            // Work out how the last frame's content moved. This must come
+            // before the shader uniforms, which include it.
+            const scroll_shifted = if (swap_chain.scroll_history) |*history|
+                self.scroll_anim.capture(
+                    @floatFromInt(self.size.cell.height),
+                    history.has_last_frame,
+                )
+            else
+                false;
+
             // Upload images to the GPU as necessary.
             _ = self.images.upload(self.alloc, &self.api);
 
@@ -2059,8 +2163,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             {
                 var pass = frame_ctx.renderPass(&.{.{
-                    .target = if (frame.custom_shader_state) |state|
-                        .{ .texture = state.back_texture }
+                    .target = if (swap_chain.scroll_history) |history|
+                        .{ .texture = history.frames[0] }
                     else
                         .{ .target = frame.target },
                     .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
@@ -2133,6 +2237,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // If we have custom shaders, then we render them.
             if (frame.custom_shader_state) |*state| {
+                const history = &swap_chain.scroll_history.?;
+                defer history.frameDrawn();
+
                 // The background alone, for shaders that draw over it.
                 {
                     var pass = frame_ctx.renderPass(&.{.{
@@ -2155,11 +2262,47 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // Sync our uniforms.
                 try state.uniforms.sync(&.{self.custom_shader_uniforms});
 
-                for (self.shaders.post_pipelines, 0..) |pipeline, i| {
+                // This is empty if the shaders failed to build. Otherwise
+                // the first is our own (see `initShaders`).
+                const post_pipelines = self.shaders.post_pipelines;
+                if (post_pipelines.len == 0) return false;
+
+                // Move content that scrolled out into the page.
+                if (scroll_shifted) {
+                    var pass = frame_ctx.renderPass(&.{.{
+                        .target = .{ .texture = history.pages[1] },
+                        .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
+                    }});
+                    defer pass.complete();
+                    pass.step(.{
+                        .pipeline = post_pipelines[0],
+                        .uniforms = state.uniforms.buffer,
+                        .textures = &.{
+                            history.frames[1],
+                            null,
+                            null,
+                            history.pages[0],
+                        },
+                        .samplers = &.{
+                            state.sampler,
+                            null,
+                            null,
+                            state.sampler,
+                        },
+                        .draw = .{
+                            .type = .triangle,
+                            .vertex_count = 3,
+                        },
+                    });
+                    std.mem.swap(Texture, &history.pages[0], &history.pages[1]);
+                }
+
+                const custom_pipelines = post_pipelines[1..];
+                for (custom_pipelines, 0..) |pipeline, i| {
                     defer state.swap();
 
                     var pass = frame_ctx.renderPass(&.{.{
-                        .target = if (i < self.shaders.post_pipelines.len - 1)
+                        .target = if (i < custom_pipelines.len - 1)
                             .{ .texture = state.front_texture }
                         else
                             .{ .target = frame.target },
@@ -2171,11 +2314,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         .pipeline = pipeline,
                         .uniforms = state.uniforms.buffer,
                         .textures = &.{
-                            state.back_texture,
+                            if (i == 0) history.frames[0] else state.back_texture,
                             state.bg_texture,
                             state.cells_texture,
+                            history.pages[0],
                         },
                         .samplers = &.{
+                            state.sampler,
                             state.sampler,
                             state.sampler,
                             state.sampler,
@@ -2677,6 +2822,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 0,
             };
             uniforms.channel_resolution[1] = uniforms.channel_resolution[0];
+            uniforms.channel_resolution[3] = uniforms.channel_resolution[0];
 
             // The first cell's top-left corner and the size of a cell, in
             // fragCoord space.
@@ -2719,11 +2865,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // lower on screen comes from higher up. Rounded to whole
                 // pixels so text doesn't blur between two rows of the
                 // linearly sampled frame.
-                const offset = @round(region.offset);
+                // The rest follow the same direction: how much scrolled out
+                // content there is, and how far to look back into the last
+                // frame for where the content was.
+                const dir: f32 = if (GraphicsAPI.custom_shader_y_is_down) -1 else 1;
                 uniforms.scroll_offset[i] = .{
-                    if (GraphicsAPI.custom_shader_y_is_down) -offset else offset,
-                    0,
-                    0,
+                    dir * @round(region.offset),
+                    dir * region.history,
+                    -dir * region.shift,
                     0,
                 };
             }

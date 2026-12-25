@@ -2,7 +2,8 @@
 //
 // Ghostty records which regions of the screen scrolled and springs a pixel
 // offset per region back to zero. This draws each region's content displaced
-// by its offset. Text that pops in without scrolling dissolves in over its
+// by its offset, with the content that scrolled out of the region following
+// it. Text that pops in without scrolling dissolves in over its
 // cell's background (see `text-fade-in-duration`).
 //
 // List it before any other custom shader so they run on the shifted image,
@@ -70,11 +71,23 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         if (any(lessThan(fragCoord, lo)) || any(greaterThanEqual(fragCoord, hi))) continue;
 
         // The offset is already signed for this backend's y direction.
-        // Where the content hasn't arrived yet, the sample is clamped to
-        // the region's edge row, which stretches that row's background
-        // (with its transparency) over the gap. Clamping also keeps the
-        // sample off a status line or a neighbouring split.
-        src.y = clamp(fragCoord.y + iScrollOffset[i].x, lo.y + 0.5, hi.y - 0.5);
+        src.y = fragCoord.y + iScrollOffset[i].x;
+
+        // Past the region's edge is the content that scrolled out.
+        float known = iScrollOffset[i].y;
+        bool below = src.y < lo.y && src.y > lo.y + known;
+        bool above = src.y >= hi.y && src.y < hi.y + known;
+        if (below || above) {
+            src.y += below ? r.w : -r.w;
+            fragColor = texture(iChannel3, src / iResolution.xy);
+            return;
+        }
+
+        // Where that isn't known, the sample is clamped to the region's
+        // edge row, which stretches that row's background (with its
+        // transparency) over the gap. Clamping also keeps the sample off a
+        // status line or a neighbouring split.
+        src.y = clamp(src.y, lo.y + 0.5, hi.y - 0.5);
         break;
     }
 

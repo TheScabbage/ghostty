@@ -108,6 +108,32 @@ pub fn loadFromFile(
         );
     };
 
+    return try loadFromSource(alloc_gpa, src, path, target);
+}
+
+/// The shader Ghostty runs before the custom shaders to keep the content
+/// that scrolled out of each scroll region.
+pub fn loadScrollHistory(alloc_gpa: Allocator, target: Target) ![:0]const u8 {
+    return try loadFromSource(
+        alloc_gpa,
+        @embedFile("shaders/scroll_history.glsl"),
+        "scroll_history.glsl",
+        target,
+    );
+}
+
+/// Convert shader source to the target language. `path` is only for
+/// messages.
+fn loadFromSource(
+    alloc_gpa: Allocator,
+    src: []const u8,
+    path: []const u8,
+    target: Target,
+) ![:0]const u8 {
+    var arena = ArenaAllocator.init(alloc_gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
     // Convert to full GLSL
     const glsl: [:0]const u8 = glsl: {
         var stream: std.Io.Writer.Allocating = .init(alloc);
@@ -522,6 +548,17 @@ test "smooth scroll shader compiles to msl and glsl" {
     defer alloc.free(msl);
     const glsl = try glslFromSpv(alloc, spvlist.items);
     defer alloc.free(glsl);
+}
+
+test "scroll history shader compiles to msl and glsl" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    for ([_]Target{ .glsl, .msl }) |target| {
+        const src = try loadScrollHistory(alloc, target);
+        defer alloc.free(src);
+        try testing.expect(src.len > 0);
+    }
 }
 
 const test_crt = @embedFile("shaders/test_shadertoy_crt.glsl");

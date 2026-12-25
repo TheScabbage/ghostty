@@ -3177,6 +3177,12 @@ keybind: Keybinds = .{},
 ///    from 0 to 1 (see `text-fade-in-duration`). Read it with
 ///    `cellFadeIn(fragCoord)`, or `texelFetch` with `gridCell(fragCoord)`.
 ///
+///  * `sampler2D iChannel3` - The page of content that scrolled out of each
+///    scroll region, to draw in the gap a smooth scroll leaves. It's the
+///    size of the region and stored at the region's own position, so
+///    content `d` pixels past one edge is `d` pixels in from the other. See
+///    `iScrollOffset` for which edge and how much of it is there.
+///
 ///  * `vec3 iResolution` - Output texture size, `[width, height, 1]` (in px).
 ///
 ///  * `float iTime` - Time in seconds since first frame was rendered.
@@ -3191,9 +3197,8 @@ keybind: Keybinds = .{},
 ///
 ///  * `vec3 iChannelResolution[4]` - Resolutions of the 4 input samplers.
 ///
-///    `iChannelResolution[0]` and `iChannelResolution[1]` are identical to
-///    `iResolution`. `iChannelResolution[2]` is the grid size in cells.
-///    `iChannel3` doesn't exist.
+///    These are identical to `iResolution`, except `iChannelResolution[2]`,
+///    which is the grid size in cells.
 ///
 ///  * `vec4 iMouse` - Mouse input info. (NOT CURRENTLY SUPPORTED)
 ///
@@ -3280,7 +3285,12 @@ keybind: Keybinds = .{},
 ///    content where it appears mid-scroll: sample the frame at
 ///    `fragCoord + vec2(0, iScrollOffset[i].x)`. It springs back to 0 (see
 ///    `scroll-animation-stiffness`). Sign is already adjusted for the
-///    renderer's y direction.
+///    renderer's y direction. It's never more than the region's height,
+///    however far the content scrolled.
+///
+///    `y` is how many pixels of content `iChannel3` has past the region's
+///    edge: past the minimum edge if negative, or the maximum edge if
+///    positive. `z` is how far the content moved since the last frame.
 ///
 ///  * `vec4 iGrid` - The cell grid. `xy` is the corner of the first cell
 ///    (top left) in `fragCoord` space and `zw` is the size of a cell. `w`
@@ -3360,8 +3370,8 @@ keybind: Keybinds = .{},
 /// including the new lines a scroll brings in, slides instead. Text a
 /// full-screen app moves a few cells to the side by redrawing it doesn't
 /// fade either.
-/// Nothing fades when more than half the screen changes at once, such as
-/// when an app starts or output scrolls past quickly.
+/// Nothing fades when more than half the screen or its text changes at
+/// once, such as when an app starts or pages by redrawing.
 @"text-fade-in-duration": f32 = 0.15,
 
 /// Bell features to enable if bell support is available in your runtime. Not

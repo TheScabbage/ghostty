@@ -359,13 +359,17 @@ fn keepUnmoved(out: *Regions, r: Region, events: []const ScrollEvent) void {
     }
 }
 
+/// Whether `event` snaps into place instead of animating: more than half
+/// its rows moved in one frame. Fast output like `cat big.log` would
+/// otherwise hold the region at a permanent offset with a blank band.
+pub fn snaps(event: ScrollEvent) bool {
+    return @as(u64, @abs(event.rows)) * 2 > event.height();
+}
+
 /// Append the regions for the rows of `event`.
 fn addMoved(self: *const ScrollAnim, out: *Regions, event: ScrollEvent, cell_height: f32) void {
-    // Snap instead of animating when more than half the rows moved in
-    // one frame. Fast output like `cat big.log` would otherwise hold the
-    // region at a permanent offset with a blank band.
+    if (snaps(event)) return;
     const height = event.height();
-    if (@as(u64, @abs(event.rows)) * 2 > height) return;
 
     const height_px = @as(f32, @floatFromInt(height)) * cell_height;
     const moved_px = @as(f32, @floatFromInt(event.rows)) * cell_height;

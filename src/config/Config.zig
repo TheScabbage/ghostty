@@ -3168,6 +3168,15 @@ keybind: Keybinds = .{},
 ///    shaders are specified, the output of previous shaders is written to
 ///    this texture, to allow combining multiple effects.
 ///
+///  * `sampler2D iChannel1` - The frame's background alone: the background
+///    color or image and the cell background colors, without text. It's
+///    the same for every shader in the chain. Kitty images aren't in it.
+///
+///  * `sampler2D iChannel2` - One texel per cell, from the top left of the
+///    grid. `r` is how far text that appeared in the cell has faded in,
+///    from 0 to 1 (see `text-fade-in-duration`). Read it with
+///    `cellFadeIn(fragCoord)`, or `texelFetch` with `gridCell(fragCoord)`.
+///
 ///  * `vec3 iResolution` - Output texture size, `[width, height, 1]` (in px).
 ///
 ///  * `float iTime` - Time in seconds since first frame was rendered.
@@ -3182,8 +3191,9 @@ keybind: Keybinds = .{},
 ///
 ///  * `vec3 iChannelResolution[4]` - Resolutions of the 4 input samplers.
 ///
-///    Currently only `iChannel0` exists, and `iChannelResolution[0]` is
-///    identical to `iResolution`.
+///    `iChannelResolution[0]` and `iChannelResolution[1]` are identical to
+///    `iResolution`. `iChannelResolution[2]` is the grid size in cells.
+///    `iChannel3` doesn't exist.
 ///
 ///  * `vec4 iMouse` - Mouse input info. (NOT CURRENTLY SUPPORTED)
 ///
@@ -3272,6 +3282,18 @@ keybind: Keybinds = .{},
 ///    `scroll-animation-stiffness`). Sign is already adjusted for the
 ///    renderer's y direction.
 ///
+///  * `vec4 iGrid` - The cell grid. `xy` is the corner of the first cell
+///    (top left) in `fragCoord` space and `zw` is the size of a cell. `w`
+///    is negative where `fragCoord.y` points up, so cell `c` covers
+///    `iGrid.xy + iGrid.zw * c` to `iGrid.xy + iGrid.zw * (c + 1)`.
+///
+///  * `ivec2 gridCell(vec2 p)` - A function: the column and row of the
+///    cell at `p`, counting from the top left. Out of range outside the
+///    grid.
+///
+///  * `float cellFadeIn(vec2 p)` - A function: how far the text in the
+///    cell at `p` has faded in, from 0 to 1. 1 outside the grid.
+///
 /// If the shader fails to compile, the shader will be ignored. Any errors
 /// related to shader compilation will not show up as configuration errors
 /// and only show up in the log, since shader compilation happens after
@@ -3328,6 +3350,19 @@ keybind: Keybinds = .{},
 /// the fastest settle that never overshoots. Lower values bounce past the
 /// target before settling, higher values approach it more slowly.
 @"scroll-animation-damping": f32 = 1,
+
+/// Seconds that text appearing on screen takes to fade in, for custom
+/// shaders that draw it (see `iChannel2` under `custom-shader`). 0 turns it
+/// off.
+///
+/// Text fades when it pops in: printed, or redrawn with different text,
+/// anywhere that isn't sliding with a smooth scroll. Text that scrolls,
+/// including the new lines a scroll brings in, slides instead. Text a
+/// full-screen app moves a few cells to the side by redrawing it doesn't
+/// fade either.
+/// Nothing fades when more than half the screen changes at once, such as
+/// when an app starts or output scrolls past quickly.
+@"text-fade-in-duration": f32 = 0.15,
 
 /// Bell features to enable if bell support is available in your runtime. Not
 /// all features are available on all runtimes. The format of this is a list of

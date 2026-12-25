@@ -45,6 +45,9 @@ pub const Uniforms = extern struct {
     scroll_region: [ScrollAnim.max_regions][4]f32 align(16),
     scroll_offset: [ScrollAnim.max_regions][4]f32 align(16),
     scroll_region_count: i32 align(4),
+    // The cell grid: xy is the top-left corner of the first cell, zw the
+    // size of a cell, negative in y where fragCoord's y points up.
+    grid: [4]f32 align(16),
 };
 
 /// The target to load shaders for.
@@ -413,6 +416,7 @@ test "custom shader selection uniform layout matches compiled GLSL" {
         .{ "scroll_region", "iScrollRegion" },
         .{ "scroll_offset", "iScrollOffset" },
         .{ "scroll_region_count", "iScrollRegionCount" },
+        .{ "grid", "iGrid" },
     }) |field| {
         var found = false;
         for (0..c.spvc_type_get_num_member_types(typ)) |i| {

@@ -33,6 +33,7 @@ layout(binding = 1, std140) uniform Globals {
     uniform vec4  iScrollRegion[MAX_SCROLL_REGIONS];
     uniform vec4  iScrollOffset[MAX_SCROLL_REGIONS];
     uniform int   iScrollRegionCount;
+    uniform vec4  iGrid;
 };
 
 #define CURSORSTYLE_BLOCK        0
@@ -43,15 +44,36 @@ layout(binding = 1, std140) uniform Globals {
 
 layout(binding = 0) uniform sampler2D iChannel0;
 
-// These are unused currently by Ghostty:
-// layout(binding = 1) uniform sampler2D iChannel1;
-// layout(binding = 2) uniform sampler2D iChannel2;
+// The frame's background alone: the background color or image and the
+// cell backgrounds, without text.
+layout(binding = 1) uniform sampler2D iChannel1;
+
+// One texel per cell. r is how far text that appeared in the cell has
+// faded in. Its size is iChannelResolution[2].
+layout(binding = 2) uniform sampler2D iChannel2;
+
+// This is unused currently by Ghostty:
 // layout(binding = 3) uniform sampler2D iChannel3;
 
 layout(location = 0) in vec4 gl_FragCoord;
 layout(location = 0) out vec4 _fragColor;
 
 #define texture2D texture
+
+// The column and row of the cell at p (in fragCoord space), counting from
+// the top left of the grid. Outside the grid it's out of range.
+ivec2 gridCell(vec2 p) {
+    return ivec2(floor((p - iGrid.xy) / iGrid.zw));
+}
+
+// How far the text in the cell at p has faded in since it appeared: 0
+// when it just appeared, 1 once settled. 1 outside the grid.
+float cellFadeIn(vec2 p) {
+    ivec2 cell = gridCell(p);
+    ivec2 size = ivec2(iChannelResolution[2].xy);
+    if (any(lessThan(cell, ivec2(0))) || any(greaterThanEqual(cell, size))) return 1.0;
+    return texelFetch(iChannel2, cell, 0).r;
+}
 
 void mainImage( out vec4 fragColor, in vec2 fragCoord );
 void main() { mainImage (_fragColor, gl_FragCoord.xy); }

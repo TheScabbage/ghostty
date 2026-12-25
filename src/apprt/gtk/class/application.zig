@@ -3344,6 +3344,10 @@ fn setGtkEnv(config: *const CoreConfig) std.Io.Writer.Error!void {
         // Disabling Vulkan also saves hundreds of milliseconds of initialization
         // time on certain systems.
         vulkan: bool = true,
+        // Graphics offload puts the render surface on a Wayland subsurface,
+        // and GTK 4.24 can crash in gdk_wayland_surface_clear_frame_callback
+        // on a stale subsurface frame callback.
+        offload: bool = true,
     } = .{};
 
     {

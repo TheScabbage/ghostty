@@ -23,6 +23,7 @@ const imagepkg = @import("image.zig");
 const ImageState = imagepkg.State;
 const shadertoy = @import("shadertoy.zig");
 const ScrollAnim = @import("scroll_anim.zig");
+const TextFade = @import("text_fade.zig");
 const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
@@ -194,6 +195,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Smooth scrolling offsets passed to custom shaders.
         scroll_anim: ScrollAnim,
+
+        /// Fade-in progress of each cell passed to custom shaders.
+        text_fade: TextFade,
 
         /// Timestamp we rendered out first frame.
         ///
@@ -495,6 +499,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             front_texture: Texture,
             back_texture: Texture,
 
+            /// The frame's background without text (iChannel1), drawn
+            /// once per frame and read by every shader.
+            bg_texture: Texture,
+
+            /// One texel per cell with its fade-in progress (iChannel2).
+            cells_texture: Texture,
+
+            /// The `TextFade.generation` that `cells_texture` holds.
+            cells_generation: ?u64 = null,
+
             /// Shadertoy uses a sampler for accessing the various channel
             /// textures. In Metal, we need to explicitly create these since
             /// the glslang-to-msl compiler doesn't do it for us (as we
@@ -538,6 +552,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     null,
                 );
                 errdefer back_texture.deinit();
+                const bg_texture = try Texture.init(
+                    api.textureOptions(),
+                    1,
+                    1,
+                    null,
+                );
+                errdefer bg_texture.deinit();
+                const cells_texture = try Texture.init(
+                    api.imageTextureOptions(.rgba, false),
+                    1,
+                    1,
+                    null,
+                );
+                errdefer cells_texture.deinit();
 
                 const sampler = try Sampler.init(api.samplerOptions());
                 errdefer sampler.deinit();
@@ -545,6 +573,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 return .{
                     .front_texture = front_texture,
                     .back_texture = back_texture,
+                    .bg_texture = bg_texture,
+                    .cells_texture = cells_texture,
                     .sampler = sampler,
                     .uniforms = uniforms,
                 };
@@ -553,6 +583,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             pub fn deinit(self: *CustomShaderState) void {
                 self.front_texture.deinit();
                 self.back_texture.deinit();
+                self.bg_texture.deinit();
+                self.cells_texture.deinit();
                 self.sampler.deinit();
                 self.uniforms.deinit();
             }
@@ -577,12 +609,48 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     null,
                 );
                 errdefer back_texture.deinit();
+                const bg_texture = try Texture.init(
+                    api.textureOptions(),
+                    @intCast(width),
+                    @intCast(height),
+                    null,
+                );
+                errdefer bg_texture.deinit();
 
                 self.front_texture.deinit();
                 self.back_texture.deinit();
+                self.bg_texture.deinit();
 
                 self.front_texture = front_texture;
                 self.back_texture = back_texture;
+                self.bg_texture = bg_texture;
+            }
+
+            /// Upload each cell's fade-in progress if it changed since
+            /// this frame state last did.
+            pub fn syncCells(
+                self: *CustomShaderState,
+                api: GraphicsAPI,
+                fade: *const TextFade,
+            ) !void {
+                if (self.cells_generation == fade.generation) return;
+
+                const width, const height = fade.texelSize();
+                if (self.cells_texture.width != width or
+                    self.cells_texture.height != height)
+                {
+                    const texture = try Texture.init(
+                        api.imageTextureOptions(.rgba, false),
+                        width,
+                        height,
+                        null,
+                    );
+                    self.cells_texture.deinit();
+                    self.cells_texture = texture;
+                }
+
+                try self.cells_texture.replaceRegion(0, 0, width, height, fade.texelData());
+                self.cells_generation = fade.generation;
             }
         };
 
@@ -629,6 +697,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             custom_shader_animation: configpkg.CustomShaderAnimation,
             scroll_animation_stiffness: f32,
             scroll_animation_damping: f32,
+            text_fade_in_duration: f32,
             custom_shader_hide_cursor: bool,
 
             pub fn init(
@@ -707,6 +776,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .custom_shader_animation = config.@"custom-shader-animation",
                     .scroll_animation_stiffness = @max(1, config.@"scroll-animation-stiffness"),
                     .scroll_animation_damping = @max(0, config.@"scroll-animation-damping"),
+                    .text_fade_in_duration = @max(0, config.@"text-fade-in-duration"),
                     .custom_shader_hide_cursor = config.@"custom-shader-hide-cursor",
                     .arena = arena,
                 };
@@ -825,10 +895,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     .scroll_region = @splat(@splat(0)),
                     .scroll_offset = @splat(@splat(0)),
                     .scroll_region_count = 0,
+                    .grid = @splat(0),
                 },
                 .scroll_anim = .{
                     .stiffness = options.config.scroll_animation_stiffness,
                     .damping = options.config.scroll_animation_damping,
+                },
+                .text_fade = .{
+                    .duration = options.config.text_fade_in_duration,
                 },
                 .bg_image_buffer = undefined,
 
@@ -863,6 +937,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (self.overlay) |*overlay| overlay.deinit(self.alloc);
             self.terminal_state.deinit(self.alloc);
             self.scroll_anim.deinit(self.alloc);
+            self.text_fade.deinit(self.alloc);
             if (self.search_selected_match) |*m| m.arena.deinit();
             if (self.search_matches) |*m| m.arena.deinit();
 
@@ -1163,10 +1238,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 };
             };
 
-            // Smooth scrolling redraws on the same cadence while any
-            // region is moving, regardless of the animation config.
+            // Smooth scrolling and text fading redraw on the same cadence
+            // while anything is moving, regardless of the animation config.
             const scroll_delay: ?u64 = if (self.has_custom_shaders and
-                self.scroll_anim.isAnimating()) draw_interval_ms else null;
+                (self.scroll_anim.isAnimating() or self.text_fade.isAnimating()))
+                draw_interval_ms
+            else
+                null;
 
             // Kitty animations tick during updateFrame; between
             // updates the deadline is absolute on the animation
@@ -1607,14 +1685,23 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.terminal_state.endUpdate();
 
             // Drop the rows of this frame's scrolls that the app repainted
-            // where they were, so they don't animate.
+            // where they were, so they don't animate, then fade in the text
+            // that appeared.
             if (self.has_custom_shaders) {
                 self.scroll_anim.refine(
                     self.alloc,
                     &critical.scroll_events,
                     &self.terminal_state,
                 );
-            } else self.scroll_anim.forgetRows();
+                self.text_fade.update(
+                    self.alloc,
+                    &critical.scroll_events,
+                    &self.terminal_state,
+                );
+            } else {
+                self.scroll_anim.forgetRows();
+                self.text_fade.forget();
+            }
 
             // Outside the critical area we can update our links to contain
             // our regex results.
@@ -1985,29 +2072,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 //
                 // Otherwise, if we don't have a background image, we
                 // draw the background color by itself in its own step.
-                //
-                // NOTE: We don't use the clear_color for this because that
-                //       would require us to do color space conversion on the
-                //       CPU-side. In the future when we have utilities for
-                //       that we should remove this step and use clear_color.
-
-                if (self.bg_image) |img| switch (img) {
-                    .ready => |texture| pass.step(.{
-                        .pipeline = self.shaders.pipelines.bg_image,
-                        .uniforms = frame.uniforms.buffer,
-                        .buffers = &.{frame.bg_image_buffer.buffer},
-                        .textures = &.{texture},
-                        .draw = .{ .type = .triangle, .vertex_count = 3 },
-                    }),
-                    else => {},
-                } else {
-                    pass.step(.{
-                        .pipeline = self.shaders.pipelines.bg_color,
-                        .uniforms = frame.uniforms.buffer,
-                        .buffers = &.{ null, frame.cells_bg.buffer },
-                        .draw = .{ .type = .triangle, .vertex_count = 3 },
-                    });
-                }
+                self.drawBackground(&pass, frame);
 
                 // Then we draw any kitty images that need
                 // to be behind text AND cell backgrounds.
@@ -2019,12 +2084,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 );
 
                 // Then we draw any opaque cell backgrounds.
-                pass.step(.{
-                    .pipeline = self.shaders.pipelines.cell_bg,
-                    .uniforms = frame.uniforms.buffer,
-                    .buffers = &.{ null, frame.cells_bg.buffer },
-                    .draw = .{ .type = .triangle, .vertex_count = 3 },
-                });
+                self.drawCellBackgrounds(&pass, frame);
 
                 // Kitty images between cell backgrounds and text.
                 self.images.draw(
@@ -2073,6 +2133,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             // If we have custom shaders, then we render them.
             if (frame.custom_shader_state) |*state| {
+                // The background alone, for shaders that draw over it.
+                {
+                    var pass = frame_ctx.renderPass(&.{.{
+                        .target = .{ .texture = state.bg_texture },
+                        .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
+                    }});
+                    defer pass.complete();
+                    self.drawBackground(&pass, frame);
+                    self.drawCellBackgrounds(&pass, frame);
+                }
+
+                try state.syncCells(self.api, &self.text_fade);
+                self.custom_shader_uniforms.channel_resolution[2] = .{
+                    @floatFromInt(state.cells_texture.width),
+                    @floatFromInt(state.cells_texture.height),
+                    1,
+                    0,
+                };
+
                 // Sync our uniforms.
                 try state.uniforms.sync(&.{self.custom_shader_uniforms});
 
@@ -2091,8 +2170,16 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     pass.step(.{
                         .pipeline = pipeline,
                         .uniforms = state.uniforms.buffer,
-                        .textures = &.{state.back_texture},
-                        .samplers = &.{state.sampler},
+                        .textures = &.{
+                            state.back_texture,
+                            state.bg_texture,
+                            state.cells_texture,
+                        },
+                        .samplers = &.{
+                            state.sampler,
+                            state.sampler,
+                            state.sampler,
+                        },
                         .draw = .{
                             .type = .triangle,
                             .vertex_count = 3,
@@ -2102,6 +2189,51 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             return false;
+        }
+
+        /// Draw the background color, or the background image which
+        /// includes it.
+        ///
+        /// NOTE: We don't use the clear_color for this because that
+        ///       would require us to do color space conversion on the
+        ///       CPU-side. In the future when we have utilities for
+        ///       that we should remove this step and use clear_color.
+        fn drawBackground(
+            self: *Self,
+            pass: *RenderPass,
+            frame: *const FrameState,
+        ) void {
+            if (self.bg_image) |img| switch (img) {
+                .ready => |texture| pass.step(.{
+                    .pipeline = self.shaders.pipelines.bg_image,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{frame.bg_image_buffer.buffer},
+                    .textures = &.{texture},
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                }),
+                else => {},
+            } else {
+                pass.step(.{
+                    .pipeline = self.shaders.pipelines.bg_color,
+                    .uniforms = frame.uniforms.buffer,
+                    .buffers = &.{ null, frame.cells_bg.buffer },
+                    .draw = .{ .type = .triangle, .vertex_count = 3 },
+                });
+            }
+        }
+
+        /// Draw the opaque cell backgrounds.
+        fn drawCellBackgrounds(
+            self: *Self,
+            pass: *RenderPass,
+            frame: *const FrameState,
+        ) void {
+            pass.step(.{
+                .pipeline = self.shaders.pipelines.cell_bg,
+                .uniforms = frame.uniforms.buffer,
+                .buffers = &.{ null, frame.cells_bg.buffer },
+                .draw = .{ .type = .triangle, .vertex_count = 3 },
+            });
         }
 
         // Callback from the graphics API when a frame is completed.
@@ -2257,6 +2389,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             self.scroll_anim.stiffness = config.scroll_animation_stiffness;
             self.scroll_anim.damping = config.scroll_animation_damping;
+            self.text_fade.duration = config.text_fade_in_duration;
 
             // Set our new color space and blending
             self.uniforms.bools.use_display_p3 = config.colorspace == .@"display-p3";
@@ -2543,6 +2676,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 1,
                 0,
             };
+            uniforms.channel_resolution[1] = uniforms.channel_resolution[0];
+
+            // The first cell's top-left corner and the size of a cell, in
+            // fragCoord space.
+            const cell_w: f32 = @floatFromInt(cell.width);
+            const cell_h: f32 = @floatFromInt(cell.height);
+            const grid_top: f32 = @floatFromInt(padding.top);
+            uniforms.grid = if (GraphicsAPI.custom_shader_y_is_down)
+                .{ @floatFromInt(padding.left), grid_top, cell_w, cell_h }
+            else
+                .{
+                    @floatFromInt(padding.left),
+                    @as(f32, @floatFromInt(screen.height)) - grid_top,
+                    cell_w,
+                    -cell_h,
+                };
+
+            // Advance text fades. The texture is uploaded in drawFrame.
+            _ = self.text_fade.step(uniforms.time_delta);
 
             // Advance smooth scrolling and hand the regions to the shaders.
             _ = self.scroll_anim.step(uniforms.time_delta);

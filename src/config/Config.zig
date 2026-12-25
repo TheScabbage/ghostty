@@ -3372,6 +3372,10 @@ keybind: Keybinds = .{},
 /// fade either.
 /// Nothing fades when more than half the screen or its text changes at
 /// once, such as when an app starts or pages by redrawing.
+///
+/// Each time text fades in a cell, the next fade there is twice as fast, so
+/// that text that changes quickly stays legible. This wears off, halving
+/// the speed every half second, until fades take this long again.
 @"text-fade-in-duration": f32 = 0.15,
 
 /// Bell features to enable if bell support is available in your runtime. Not

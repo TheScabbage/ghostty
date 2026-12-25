@@ -8,6 +8,10 @@
 //! texture (`iChannel2`) and draw the text in over the frame's background
 //! (`iChannel1`).
 //!
+//! A cell whose text keeps changing would never finish a fade and turn to
+//! static, so each fade in a cell doubles the speed of the next one there.
+//! That wears off while the cell is left alone (see `heat`).
+//!
 //! Like `ScrollAnim`, the state lives here because custom shaders keep
 //! nothing between frames.
 const TextFade = @This();
@@ -21,6 +25,15 @@ const ScrollEvent = ScrollAnim.ScrollEvent;
 /// Longest frame time a step advances. A stalled frame shouldn't skip a
 /// fade.
 const max_dt: f32 = 1.0 / 30.0;
+
+/// Seconds for a cell to lose one unit of heat, which halves its fade
+/// speed. Cells that change less often than this always fade at the base
+/// speed.
+const cooldown: f32 = 0.5;
+
+/// Most heat a cell can have. Fades are then 32 times as fast, which is
+/// about a single frame at the default duration.
+const max_heat: f32 = 6;
 
 /// Furthest, in cells, that text can move sideways within a row and not
 /// fade, such as the rest of a line when typing or deleting in the middle
@@ -58,6 +71,15 @@ progress: std.ArrayList(f32) = .empty,
 /// This frame's progress, swapped into `progress` once used.
 next_progress: std.ArrayList(f32) = .empty,
 
+/// How often the text of each cell has been fading in lately. Each fade
+/// adds 1, and it drains to 0 over time. A fade is at the base speed up to
+/// 1, and twice as fast for each unit above that. It belongs to the place
+/// on screen, so it doesn't move with text that scrolls.
+heat: std.ArrayList(f32) = .empty,
+
+/// Whether any cell has heat left to drain.
+warm: bool = false,
+
 /// `progress` as RGBA bytes for the shader texture, in `r`.
 texels: std.ArrayList(u8) = .empty,
 
@@ -79,6 +101,7 @@ pub fn deinit(self: *TextFade, alloc: Allocator) void {
     self.next_cells.deinit(alloc);
     self.progress.deinit(alloc);
     self.next_progress.deinit(alloc);
+    self.heat.deinit(alloc);
     self.texels.deinit(alloc);
 }
 
@@ -95,7 +118,9 @@ pub fn forget(self: *TextFade) void {
     self.rows = 0;
     self.cells.clearRetainingCapacity();
     self.progress.clearRetainingCapacity();
+    self.heat.clearRetainingCapacity();
     self.texels.clearRetainingCapacity();
+    self.warm = false;
     self.fading = 0;
     self.generation +%= 1;
 }
@@ -149,6 +174,9 @@ pub fn update(
         );
     } else {
         // A new screen or size: everything is shown as it is.
+        self.heat.resize(alloc, len) catch return self.forget();
+        @memset(self.heat.items, 0);
+        self.warm = false;
         @memset(self.next_progress.items, 1);
         self.fading = 0;
     }
@@ -160,23 +188,46 @@ pub fn update(
     self.writeTexels(alloc);
 }
 
-/// Advance every fade by `dt` seconds. Returns true while any cell is
-/// still fading.
+/// Advance every fade by `dt_frame` seconds, the time since the last drawn
+/// frame. Returns true while any cell is still fading.
 pub fn step(self: *TextFade, dt_frame: f32) bool {
-    if (self.fading == 0) return false;
+    if (self.fading == 0 and !self.warm) return false;
 
     const dt = std.math.clamp(dt_frame, 0, max_dt);
     const inc = if (self.duration > 0) dt / self.duration else 1;
 
+    // Not limited to `max_dt`: cells cool while nothing is drawn too.
+    const cooled = @max(0, dt_frame) / cooldown;
+
     var fading: usize = 0;
-    for (self.progress.items) |*p| {
+    var warm = false;
+    for (
+        self.progress.items,
+        self.heat.items,
+        self.cells.items,
+        0..,
+    ) |*p, *heat, key, i| {
+        heat.* = @max(0, heat.* - cooled);
+        if (p.* == 0) heat.* = @min(max_heat, heat.* + 1);
+
+        // A wide character's second cell fades with its first.
+        if (key == tail_key and i % self.cols > 0) heat.* = self.heat.items[i - 1];
+
+        if (heat.* > 0) warm = true;
         if (p.* >= 1) continue;
 
         // The first frame after text appears draws none of it, like a
-        // fresh `ScrollAnim` region.
-        p.* = if (p.* == 0) std.math.floatMin(f32) else @min(1, p.* + inc);
+        // fresh `ScrollAnim` region. Sped up fades skip that, or text that
+        // changes every frame would never show.
+        const speed = @exp2(@max(0, heat.* - 1));
+        const next = if (p.* == 0 and speed == 1) 0 else p.* + inc * speed;
+        p.* = std.math.clamp(next, std.math.floatMin(f32), 1);
         if (p.* < 1) fading += 1;
     }
+    self.warm = warm;
+
+    // Only heat changed.
+    if (self.fading == 0) return false;
 
     self.fading = fading;
     self.writeTexelsInPlace();
@@ -523,6 +574,8 @@ test "step holds new text for a frame, then fades it in" {
     const alloc = testing.allocator;
     var fade: TextFade = .{ .duration = 0.125, .cols = 1, .rows = 1 };
     defer fade.deinit(alloc);
+    try fade.cells.append(alloc, 'a');
+    try fade.heat.append(alloc, 0);
     try fade.progress.append(alloc, 0);
     fade.fading = 1;
     fade.writeTexels(alloc);
@@ -534,6 +587,59 @@ test "step holds new text for a frame, then fades it in" {
     while (fade.step(1.0 / 32.0)) frames += 1;
     try testing.expectEqual(@as(usize, 3), frames);
     try testing.expectEqual(@as(u8, 255), fade.texelData()[0]);
+}
+
+/// Start a fade in the only cell of `fade` and count the frames that draw
+/// it unfinished.
+fn testFadeFrames(fade: *TextFade) usize {
+    fade.progress.items[0] = 0;
+    fade.fading = 1;
+    var frames: usize = 0;
+    while (fade.step(1.0 / 32.0)) frames += 1;
+    return frames;
+}
+
+test "step speeds up fades in a cell that keeps changing" {
+    const alloc = testing.allocator;
+    var fade: TextFade = .{ .duration = 0.125, .cols = 1, .rows = 1 };
+    defer fade.deinit(alloc);
+    try fade.cells.append(alloc, 'a');
+    try fade.heat.append(alloc, 0);
+    try fade.progress.append(alloc, 1);
+
+    try testing.expectEqual(@as(usize, 4), testFadeFrames(&fade));
+    try testing.expectEqual(@as(usize, 2), testFadeFrames(&fade));
+
+    // Text that changes every frame ends up showing at once.
+    for (0..10) |_| {
+        fade.progress.items[0] = 0;
+        fade.fading = 1;
+        _ = fade.step(1.0 / 32.0);
+    }
+    try testing.expectEqual(@as(usize, 0), testFadeFrames(&fade));
+
+    // Left alone, the cell goes back to the base speed, even if the time
+    // passes in a single frame that also starts the next fade.
+    fade.progress.items[0] = 0;
+    fade.fading = 1;
+    try testing.expect(fade.step(10));
+    try testing.expectEqual(@as(f32, 1), fade.heat.items[0]);
+
+    while (fade.step(10)) {}
+    try testing.expect(!fade.warm);
+}
+
+test "step fades both cells of a wide character at the same speed" {
+    const alloc = testing.allocator;
+    var fade: TextFade = .{ .cols = 2, .rows = 1, .fading = 2 };
+    defer fade.deinit(alloc);
+    try fade.cells.appendSlice(alloc, &.{ 0x4E00, tail_key });
+    try fade.heat.appendSlice(alloc, &.{ 2, 0 });
+    try fade.progress.appendSlice(alloc, &.{ 0, 0 });
+
+    _ = fade.step(1.0 / 120.0);
+    try testing.expect(fade.progress.items[0] > 0.1);
+    try testing.expectEqual(fade.progress.items[0], fade.progress.items[1]);
 }
 
 test "update fades text printed in place but not a new screen" {

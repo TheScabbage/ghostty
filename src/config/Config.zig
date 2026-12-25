@@ -3239,6 +3239,11 @@ keybind: Keybinds = .{},
 ///    the same time as the `iTime` uniform, allowing you to compute the
 ///    time since the change by subtracting this from `iTime`.
 ///
+///    A cursor that returns to where it was within 0.1 seconds doesn't
+///    count as having moved, and the cursor uniforms go back to what they
+///    were. If that happened within the last second, `iCurrentCursor` only
+///    follows a jump once the cursor has stayed away for 0.1 seconds.
+///
 ///  * `float iTimeFocus` - Timestamp when the surface last gained iFocus.
 ///
 ///    When the surface gains focus, this is set to the current value of

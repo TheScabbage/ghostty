@@ -24,6 +24,7 @@ const ImageState = imagepkg.State;
 const shadertoy = @import("shadertoy.zig");
 const ScrollAnim = @import("scroll_anim.zig");
 const TextFade = @import("text_fade.zig");
+const CursorTrack = @import("cursor_track.zig");
 const assert = @import("../quirks.zig").inlineAssert;
 const Allocator = std.mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
@@ -198,6 +199,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
         /// Fade-in progress of each cell passed to custom shaders.
         text_fade: TextFade,
+
+        /// The cursor moves passed to custom shaders.
+        cursor_track: CursorTrack = .{},
 
         /// Timestamp we rendered out first frame.
         ///
@@ -1313,9 +1317,12 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             };
 
             // Smooth scrolling and text fading redraw on the same cadence
-            // while anything is moving, regardless of the animation config.
+            // while anything is moving, regardless of the animation config,
+            // and so does a cursor move that's yet to be shown.
             const scroll_delay: ?u64 = if (self.has_custom_shaders and
-                (self.scroll_anim.isAnimating() or self.text_fade.isAnimating()))
+                (self.scroll_anim.isAnimating() or
+                    self.text_fade.isAnimating() or
+                    self.cursor_track.isHolding()))
                 draw_interval_ms
             else
                 null;
@@ -2798,7 +2805,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             };
             const last_frame_time = self.last_frame_time orelse now;
 
-            const since_ns: f32 = @floatFromInt(first_frame_time.durationTo(now).nanoseconds);
+            const elapsed_ns = first_frame_time.durationTo(now).nanoseconds;
+            const since_ns: f32 = @floatFromInt(elapsed_ns);
             uniforms.time = since_ns / std.time.ns_per_s;
 
             const delta_ns: f32 = @floatFromInt(last_frame_time.durationTo(now).nanoseconds);
@@ -2940,17 +2948,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                     @as(f32, @floatFromInt(cursor.color[3])) / 255.0,
                 };
 
-                const cursor_changed: bool =
-                    !std.meta.eql(new_cursor, uniforms.current_cursor) or
-                    !std.meta.eql(cursor_color, uniforms.current_cursor_color);
-
-                if (cursor_changed) {
-                    uniforms.previous_cursor = uniforms.current_cursor;
-                    uniforms.previous_cursor_color = uniforms.current_cursor_color;
-                    uniforms.current_cursor = new_cursor;
-                    uniforms.current_cursor_color = cursor_color;
-                    uniforms.cursor_change_time = uniforms.time;
-                }
+                self.cursor_track.update(
+                    new_cursor,
+                    cursor_color,
+                    cell_w,
+                    elapsed_ns,
+                    uniforms.time,
+                );
+                const state = &self.cursor_track.state;
+                uniforms.current_cursor = state.rect;
+                uniforms.current_cursor_color = state.color;
+                uniforms.previous_cursor = state.previous_rect;
+                uniforms.previous_cursor_color = state.previous_color;
+                uniforms.cursor_change_time = state.change_time;
+            } else {
+                self.cursor_track.release();
             }
 
             // Update focus uniforms

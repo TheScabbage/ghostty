@@ -15,6 +15,7 @@ const size = @import("renderer/size.zig");
 pub const shadertoy = @import("renderer/shadertoy.zig");
 pub const ScrollAnim = @import("renderer/scroll_anim.zig");
 pub const TextFade = @import("renderer/text_fade.zig");
+pub const CursorTrack = @import("renderer/cursor_track.zig");
 pub const Backend = @import("renderer/backend.zig").Backend;
 pub const GenericRenderer = @import("renderer/generic.zig").Renderer;
 pub const Metal = @import("renderer/Metal.zig");

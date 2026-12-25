@@ -482,10 +482,13 @@ pub const Tab = extern struct {
         // specify its sending surface and then do all this in the window.
 
         // If the page is selected already we don't mark it as needing
-        // attention. We only want to mark unfocused pages. This will then
-        // clear when the page is selected.
-        const page = self.getTabPage() orelse return;
-        if (page.getSelected() != 0) return;
+        // attention, unless it is in an unfocused category. We only want to
+        // mark unfocused pages. This will then clear when the page is selected
+        // or its category is focused.
+        const tab_view = self.getTabView() orelse return;
+        const page = tab_view.getPage(self.as(gtk.Widget));
+        const category_focused = tab_view.as(gtk.Widget).getChildVisible() != 0;
+        if (page.getSelected() != 0 and category_focused) return;
         page.setNeedsAttention(@intFromBool(true));
     }
 

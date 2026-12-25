@@ -367,6 +367,21 @@ pub const Action = union(Key) {
     /// Set the application window theme for this session.
     set_window_theme: WindowTheme,
 
+    /// Open a new tab in a new category. The tab should inherit from the
+    /// target surface, as with `new_tab`.
+    new_category,
+
+    /// Jump to another category of tabs.
+    goto_category: GotoCategory,
+
+    /// Move the category containing the target surface by a relative offset,
+    /// wrapping around at either end.
+    move_category: MoveCategory,
+
+    /// Move the tab containing the target surface to the category at a
+    /// relative offset from its own, wrapping around at either end.
+    move_tab_to_category: MoveTabToCategory,
+
     /// Sync with: ghostty_action_tag_e
     pub const Key = enum(c_int) {
         quit,
@@ -440,6 +455,10 @@ pub const Action = union(Key) {
         move_tab_to_new_window,
         resize_window,
         set_window_theme,
+        new_category,
+        goto_category,
+        move_category,
+        move_tab_to_category,
 
         test "ghostty.h Action.Key" {
             try lib.checkGhosttyHEnum(Key, "GHOSTTY_ACTION_");
@@ -590,6 +609,26 @@ pub const GotoTab = enum(c_int) {
     // }
 };
 
+/// The category to jump to, wrapping around at either end.
+pub const GotoCategory = enum(c_int) {
+    previous,
+    next,
+
+    test "ghostty.h GotoCategory" {
+        try lib.checkGhosttyHEnum(GotoCategory, "GHOSTTY_GOTO_CATEGORY_");
+    }
+};
+
+/// The amount to move the category by.
+pub const MoveCategory = extern struct {
+    amount: isize,
+};
+
+/// The offset of the category to move the tab to.
+pub const MoveTabToCategory = extern struct {
+    amount: isize,
+};
+
 /// The fullscreen mode to toggle to if we're moving to fullscreen.
 pub const Fullscreen = enum(c_int) {
     native,
@@ -705,11 +744,12 @@ pub const MouseVisibility = enum(c_int) {
     }
 };
 
-/// Whether to prompt for the surface, tab, or window title.
+/// Whether to prompt for the surface, tab, window, or category title.
 pub const PromptTitle = enum(c_int) {
     surface,
     tab,
     window,
+    category,
 
     test "ghostty.h PromptTitle" {
         try lib.checkGhosttyHEnum(PromptTitle, "GHOSTTY_PROMPT_TITLE_");

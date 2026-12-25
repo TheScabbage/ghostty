@@ -23,7 +23,6 @@ template $GhosttyWindow: Adw.ApplicationWindow {
   content: Adw.TabOverview tab_overview {
     create-tab => $overview_create_tab();
     notify::open => $overview_notify_open();
-    view: tab_view;
     enable-new-tab: true;
     inverted: bind template.tabs-inverted;
     // Disable the title buttons (close, maximize, minimize, ...)
@@ -50,7 +49,7 @@ template $GhosttyWindow: Adw.ApplicationWindow {
           // massive notify chain in code.
           subtitle: bind $computed_subtitle(
             template.config,
-            tab_view.selected-page.child as <$GhosttyTab>.active-surface as <$GhosttySurface>.pwd
+            tab_bar.view.selected-page.child as <$GhosttyTab>.active-surface as <$GhosttySurface>.pwd
             ) as <string>;
         };
 
@@ -86,14 +85,10 @@ template $GhosttyWindow: Adw.ApplicationWindow {
       }
 
       [top]
-      Adw.TabBar tab_bar {
-        autohide: bind template.tabs-autohide;
-        expand-tabs: bind template.tabs-wide;
-        inverted: bind template.tabs-inverted;
-        view: tab_view;
+      Gtk.Box tab_row {
+        orientation: horizontal;
         visible: bind template.tabs-visible;
 
-        [start]
         Gtk.Box {
           orientation: horizontal;
           visible: bind $titlebar_style_is_tabs(template.titlebar-style) as <bool>;
@@ -117,7 +112,17 @@ template $GhosttyWindow: Adw.ApplicationWindow {
           }
         }
 
-        [end]
+        $GhosttyCategoryBar category_bar {
+          category-clicked => $category_clicked();
+          hexpand: true;
+
+          tab-bar: Adw.TabBar tab_bar {
+            autohide: bind template.tabs-autohide;
+            expand-tabs: bind template.tabs-wide;
+            inverted: bind template.tabs-inverted;
+          };
+        }
+
         Gtk.Box {
           orientation: horizontal;
           visible: bind $titlebar_style_is_tabs(template.titlebar-style) as <bool>;
@@ -160,17 +165,8 @@ template $GhosttyWindow: Adw.ApplicationWindow {
         }
 
         Adw.ToastOverlay toast_overlay {
-          Adw.TabView tab_view {
-            notify::n-pages => $notify_n_pages();
-            notify::selected-page => $notify_selected_page();
-            close-page => $close_page();
-            page-attached => $page_attached();
-            page-detached => $page_detached();
-            create-window => $tab_create_window();
-            setup-menu => $setup_tab_menu();
-            menu-model: tab_context_menu;
-            shortcuts: none;
-          }
+          // Holds an Adw.TabView for each category.
+          Gtk.Stack category_stack {}
         }
       }
     }

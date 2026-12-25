@@ -5375,6 +5375,12 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             .window,
         ),
 
+        .prompt_category_title => return try self.rt_app.performAction(
+            .{ .surface = self },
+            .prompt_title,
+            .category,
+        ),
+
         .set_surface_title => |v| {
             const title = try self.alloc.dupeSentinel(u8, v, 0);
             defer self.alloc.free(title);
@@ -5548,6 +5554,36 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             .{ .surface = self },
             .move_tab_to_new_window,
             {},
+        ),
+
+        .new_category => return try self.rt_app.performAction(
+            .{ .surface = self },
+            .new_category,
+            {},
+        ),
+
+        .previous_category => return try self.rt_app.performAction(
+            .{ .surface = self },
+            .goto_category,
+            .previous,
+        ),
+
+        .next_category => return try self.rt_app.performAction(
+            .{ .surface = self },
+            .goto_category,
+            .next,
+        ),
+
+        .move_category => |offset| return try self.rt_app.performAction(
+            .{ .surface = self },
+            .move_category,
+            .{ .amount = offset },
+        ),
+
+        .move_tab_to_category => |offset| return try self.rt_app.performAction(
+            .{ .surface = self },
+            .move_tab_to_category,
+            .{ .amount = offset },
         ),
 
         .new_split => |direction| return try self.rt_app.performAction(

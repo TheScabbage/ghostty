@@ -209,6 +209,44 @@ label.resize-overlay {
 }
 
 /*
+ * GhosttyCategoryBar
+ */
+.category-bar button.category {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border-radius: 0;
+  font-weight: normal;
+  /* Categories overlap while they trade places. */
+  background-color: var(--headerbar-bg-color);
+}
+
+.category-bar button.category:not(.focused):hover {
+  background-image: image(alpha(currentColor, 0.07));
+}
+
+.category-bar .category-title {
+  padding: 2px 8px 0;
+  font-size: smaller;
+  opacity: 0.7;
+}
+
+.category-bar button.category.focused .category-title {
+  font-weight: bold;
+  opacity: 1;
+}
+
+.category-bar .category-tab-title {
+  padding: 0 8px;
+  opacity: 0.6;
+}
+
+.category-bar button.category.needs-attention .category-title {
+  color: var(--accent-color);
+  opacity: 1;
+}
+
+/*
  * Splits
  */
 

@@ -19,6 +19,8 @@ const gtk_version = @import("../gtk_version.zig");
 const gresource = @import("../build/gresource.zig");
 const winprotopkg = @import("../winproto.zig");
 const Common = @import("../class.zig").Common;
+const category_bar = @import("category_bar.zig");
+const CategoryBar = category_bar.CategoryBar;
 const Config = @import("config.zig").Config;
 const Application = @import("application.zig").Application;
 const CloseConfirmationDialog = @import("close_confirmation_dialog.zig").CloseConfirmationDialog;
@@ -299,14 +301,46 @@ pub const Window = extern struct {
         /// The manually overridden title.
         title_override: ?[:0]const u8 = null,
 
+        /// The categories, in order. This is only empty before the window is
+        /// initialized and after it is disposed.
+        categories: std.ArrayList(Category) = .empty,
+
+        /// The category that the title dialog was opened for, if it still
+        /// exists.
+        prompt_category: ?*adw.TabView = null,
+
+        /// The tab view of the focused category. This is only valid while
+        /// `categories` is not empty.
+        tab_view: *adw.TabView,
+
+        /// Source that removes categories without tabs.
+        empty_categories_source: ?c_uint = null,
+
         // Template bindings
         tab_overview: *adw.TabOverview,
+        tab_row: *gtk.Box,
+        category_bar: *CategoryBar,
         tab_bar: *adw.TabBar,
-        tab_view: *adw.TabView,
+        category_stack: *gtk.Stack,
+        tab_context_menu: *gio.Menu,
         toolbar: *adw.ToolbarView,
         toast_overlay: *adw.ToastOverlay,
 
         pub var offset: c_int = 0;
+    };
+
+    /// A group of tabs.
+    const Category = struct {
+        /// Holds the tabs. Owned by the category stack.
+        tab_view: *adw.TabView,
+
+        /// The manually overridden title. Owned by us.
+        title_override: ?[:0]const u8 = null,
+
+        fn setTitleOverride(self: *Category, title: ?[]const u8) void {
+            if (self.title_override) |v| glib.free(@ptrCast(@constCast(v)));
+            self.title_override = if (title) |v| glib.ext.dupeZ(u8, v) else null;
+        }
     };
 
     pub fn new(
@@ -364,6 +398,9 @@ pub const Window = extern struct {
         // are only synced from the currently active tab.
         priv.tab_bindings = gobject.BindingGroup.new();
         priv.tab_bindings.bind("title", self.as(gobject.Object), "title", .{});
+
+        // There is always a focused category to add tabs to.
+        self.addCategory();
 
         // Set our window icon. We can't set this in the blueprint file
         // because its dependent on the build config.
@@ -524,6 +561,243 @@ pub const Window = extern struct {
         return page;
     }
 
+    /// Create a new category after the focused one, with one tab that
+    /// inherits from the given parent. The new category will be focused.
+    pub fn newCategory(self: *Self, parent: ?*CoreSurface) void {
+        self.addCategory();
+        _ = self.newTabPage(parent, .tab, .none);
+    }
+
+    /// Focus another category. Returns true if the focused category changed.
+    pub fn selectCategory(
+        self: *Self,
+        direction: apprt.action.GotoCategory,
+    ) bool {
+        const priv = self.private();
+        const categories = priv.categories.items;
+        if (categories.len <= 1) return false;
+
+        const current = self.categoryIndex(priv.tab_view) orelse return false;
+        const offset: isize = switch (direction) {
+            .previous => -1,
+            .next => 1,
+        };
+        self.focusCategory(categories[
+            category_bar.wrapIndex(current, offset, categories.len)
+        ].tab_view);
+        return true;
+    }
+
+    /// Move the category containing the given surface by the given amount,
+    /// wrapping around. Returns true if it moved.
+    pub fn moveCategory(self: *Self, surface: *Surface, amount: isize) bool {
+        const categories = &self.private().categories;
+        const tab_view = ext.getAncestor(
+            adw.TabView,
+            surface.as(gtk.Widget),
+        ) orelse return false;
+        const current = self.categoryIndex(tab_view) orelse return false;
+        const desired = category_bar.wrapIndex(current, amount, categories.items.len);
+        if (desired == current) return false;
+
+        const category = categories.orderedRemove(current);
+        categories.insertAssumeCapacity(desired, category);
+        self.syncCategoryBar();
+        return true;
+    }
+
+    /// Move the tab containing the given surface to the category at the given
+    /// offset from its own, wrapping around, and focus it there. Returns true
+    /// if it moved.
+    pub fn moveTabToCategory(self: *Self, surface: *Surface, amount: isize) bool {
+        const categories = self.private().categories.items;
+        const tab = ext.getAncestor(
+            Tab,
+            surface.as(gtk.Widget),
+        ) orelse return false;
+        const source = ext.getAncestor(
+            adw.TabView,
+            tab.as(gtk.Widget),
+        ) orelse return false;
+        const current = self.categoryIndex(source) orelse return false;
+        const target = categories[
+            category_bar.wrapIndex(current, amount, categories.len)
+        ].tab_view;
+        if (target == source) return false;
+
+        // Focus the target first, so that the source is never focused while it
+        // is empty. If it ends up empty then it is removed when we're idle.
+        self.focusCategory(target);
+        const position = if (target.getSelectedPage()) |v|
+            target.getPagePosition(v) + 1
+        else
+            0;
+        const page = source.getPage(tab.as(gtk.Widget));
+        source.transferPage(page, target, position);
+        target.setSelectedPage(page);
+        surface.grabFocus();
+        return true;
+    }
+
+    /// Add an empty category after the focused one and focus it. The caller
+    /// is expected to add a tab to it.
+    fn addCategory(self: *Self) void {
+        const priv = self.private();
+
+        const tab_view: *adw.TabView = .new();
+        tab_view.setMenuModel(priv.tab_context_menu.as(gio.MenuModel));
+        tab_view.setShortcuts(.{});
+        _ = adw.TabView.signals.close_page.connect(
+            tab_view,
+            *Self,
+            tabViewClosePage,
+            self,
+            .{},
+        );
+        _ = adw.TabView.signals.page_attached.connect(
+            tab_view,
+            *Self,
+            tabViewPageAttached,
+            self,
+            .{},
+        );
+        _ = adw.TabView.signals.page_detached.connect(
+            tab_view,
+            *Self,
+            tabViewPageDetached,
+            self,
+            .{},
+        );
+        _ = adw.TabView.signals.create_window.connect(
+            tab_view,
+            *Self,
+            tabViewCreateWindow,
+            self,
+            .{},
+        );
+        _ = adw.TabView.signals.setup_menu.connect(
+            tab_view,
+            *Self,
+            setupTabMenu,
+            self,
+            .{},
+        );
+        _ = gobject.Object.signals.notify.connect(
+            tab_view,
+            *Self,
+            tabViewNPages,
+            self,
+            .{ .detail = "n-pages" },
+        );
+        _ = gobject.Object.signals.notify.connect(
+            tab_view,
+            *Self,
+            tabViewSelectedPage,
+            self,
+            .{ .detail = "selected-page" },
+        );
+
+        const index = if (priv.categories.items.len == 0)
+            0
+        else if (self.categoryIndex(priv.tab_view)) |current|
+            current + 1
+        else
+            priv.categories.items.len;
+        priv.categories.insert(
+            Application.default().allocator(),
+            index,
+            .{ .tab_view = tab_view },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => @panic("oom"),
+        };
+
+        _ = priv.category_stack.addChild(tab_view.as(gtk.Widget));
+        self.focusCategory(tab_view);
+    }
+
+    /// The index of the category with the given tab view, if it has one.
+    fn categoryIndex(self: *Self, tab_view: *adw.TabView) ?usize {
+        for (self.private().categories.items, 0..) |v, i| {
+            if (v.tab_view == tab_view) return i;
+        }
+        return null;
+    }
+
+    /// Show the category with the given tab view.
+    fn focusCategory(self: *Self, tab_view: *adw.TabView) void {
+        const priv = self.private();
+        priv.tab_view = tab_view;
+        priv.category_stack.setVisibleChild(tab_view.as(gtk.Widget));
+
+        // The tab bar frees its tabs when its view changes, but doesn't stop
+        // their animations, which then crash. Hiding it makes the animations
+        // finish first. The tab overview doesn't animate while it is closed.
+        const tab_bar = priv.tab_bar.as(gtk.Widget);
+        tab_bar.setVisible(@intFromBool(false));
+        priv.tab_bar.setView(tab_view);
+        tab_bar.setVisible(@intFromBool(true));
+        priv.tab_overview.setView(tab_view);
+
+        self.syncSelectedPage();
+        self.syncCategoryBar();
+        if (self.getActiveSurface()) |surface| surface.grabFocus();
+    }
+
+    /// Remove a category that has no tabs left. There must be another one.
+    fn removeCategory(self: *Self, index: usize) void {
+        const priv = self.private();
+        assert(priv.categories.items.len > 1);
+
+        var category = priv.categories.orderedRemove(index);
+        category.setTitleOverride(null);
+        const tab_view = category.tab_view;
+        if (priv.prompt_category == tab_view) priv.prompt_category = null;
+        if (tab_view == priv.tab_view) {
+            const categories = priv.categories.items;
+            self.focusCategory(categories[@min(index, categories.len - 1)].tab_view);
+        } else {
+            self.syncCategoryBar();
+        }
+
+        priv.category_stack.remove(tab_view.as(gtk.Widget));
+    }
+
+    /// Remove the categories that have no tabs left. If that is all of them
+    /// then this closes the window.
+    fn removeEmptyCategories(self: *Self) void {
+        const priv = self.private();
+        if (priv.categories.items.len == 0) return;
+
+        // Changing the view of an open tab overview is not safe while its
+        // tabs are animating. We get called again after it is closed and the
+        // focus timer has fired, since it is still visible while it closes.
+        if (priv.tab_overview.getOpen() != 0) return;
+        if (priv.tab_overview_focus_timer != null) return;
+
+        var i: usize = 0;
+        while (i < priv.categories.items.len) {
+            if (priv.categories.items[i].tab_view.getNPages() > 0) {
+                i += 1;
+                continue;
+            }
+            if (priv.categories.items.len == 1) {
+                self.as(gtk.Window).close();
+                return;
+            }
+            self.removeCategory(i);
+        }
+    }
+
+    fn onRemoveEmptyCategories(ud: ?*anyopaque) callconv(.c) c_int {
+        const self: *Self = @ptrCast(@alignCast(ud orelse return 0));
+
+        // Always note our source is removed
+        self.private().empty_categories_source = null;
+
+        self.removeEmptyCategories();
+        return 0;
+    }
+
     pub const SelectTab = union(enum) {
         previous,
         next,
@@ -588,18 +862,22 @@ pub const Window = extern struct {
         surface: *Surface,
         amount: isize,
     ) bool {
-        const priv = self.private();
-        const tab_view = priv.tab_view;
+        _ = self;
 
-        // If we have one tab we never move.
-        const total = tab_view.getNPages();
-        if (total == 1) return false;
-
-        // Get the tab that contains the given surface.
+        // Get the tab that contains the given surface, and the tab view
+        // of its category.
         const tab = ext.getAncestor(
             Tab,
             surface.as(gtk.Widget),
         ) orelse return false;
+        const tab_view = ext.getAncestor(
+            adw.TabView,
+            tab.as(gtk.Widget),
+        ) orelse return false;
+
+        // If we have one tab we never move.
+        const total = tab_view.getNPages();
+        if (total == 1) return false;
 
         // Get the page position that contains the tab.
         const page = tab_view.getPage(tab.as(gtk.Widget));
@@ -623,15 +901,19 @@ pub const Window = extern struct {
     }
 
     pub fn moveTabToNewWindow(self: *Self, surface: *Surface) bool {
-        const tab_view = self.private().tab_view;
         const tab = ext.getAncestor(
             Tab,
             surface.as(gtk.Widget),
         ) orelse return false;
+        const tab_view = ext.getAncestor(
+            adw.TabView,
+            tab.as(gtk.Widget),
+        ) orelse return false;
         const page = tab_view.getPage(tab.as(gtk.Widget));
 
         // Skip if this is the only tab in the existing window
-        if (tab_view.getNPages() <= 1) return false;
+        if (self.private().categories.items.len <= 1 and
+            tab_view.getNPages() <= 1) return false;
 
         const app = Application.default();
         const window = Window.new(app, .none);
@@ -731,15 +1013,77 @@ pub const Window = extern struct {
         );
 
         // Move the tab bar to the proper location.
-        priv.toolbar.remove(priv.tab_bar.as(gtk.Widget));
+        priv.toolbar.remove(priv.tab_row.as(gtk.Widget));
         switch (config.@"gtk-tabs-location") {
-            .top => priv.toolbar.addTopBar(priv.tab_bar.as(gtk.Widget)),
-            .bottom => priv.toolbar.addBottomBar(priv.tab_bar.as(gtk.Widget)),
+            .top => priv.toolbar.addTopBar(priv.tab_row.as(gtk.Widget)),
+            .bottom => priv.toolbar.addBottomBar(priv.tab_row.as(gtk.Widget)),
         }
 
         // Do our window-protocol specific appearance sync.
         priv.winproto.syncAppearance() catch |err| {
             log.warn("failed to sync winproto appearance error={}", .{err});
+        };
+    }
+
+    /// Sync the category bar with our categories and their tabs.
+    fn syncCategoryBar(self: *Self) void {
+        const priv = self.private();
+        const focused = self.categoryIndex(priv.tab_view) orelse return;
+
+        const alloc = Application.default().allocator();
+        const categories = alloc.alloc(
+            CategoryBar.Category,
+            priv.categories.items.len,
+        ) catch |err| {
+            log.warn("failed to sync category bar error={}", .{err});
+            return;
+        };
+        defer alloc.free(categories);
+        for (priv.categories.items, categories) |v, *category| {
+            category.* = describeCategory(v);
+        }
+
+        priv.category_bar.setCategories(
+            categories,
+            focused,
+            @intCast(priv.tab_view.getNPages()),
+        );
+
+        // This depends on the number of categories.
+        self.as(gobject.Object).notifyByPspec(
+            properties.@"tabs-autohide".impl.param_spec,
+        );
+    }
+
+    /// The result is only valid until the titles of the category's tabs change.
+    fn describeCategory(category: Category) CategoryBar.Category {
+        const tab_view = category.tab_view;
+        const page = tab_view.getSelectedPage() orelse return .{
+            .key = tab_view,
+            .title = category.title_override orelse "",
+            .tab_title = "",
+            .needs_attention = false,
+        };
+        const tab_title = std.mem.span(page.getTitle());
+
+        // Name the category after the directory of its selected tab.
+        const title = category.title_override orelse title: {
+            const tab = gobject.ext.cast(Tab, page.getChild()) orelse
+                break :title tab_title;
+            const surface = tab.getActiveSurface() orelse break :title tab_title;
+            const pwd = surface.getPwd() orelse break :title tab_title;
+            break :title category_bar.directoryName(pwd);
+        };
+
+        const needs_attention = for (0..@intCast(tab_view.getNPages())) |i| {
+            if (tab_view.getNthPage(@intCast(i)).getNeedsAttention() != 0) break true;
+        } else false;
+
+        return .{
+            .key = tab_view,
+            .title = title,
+            .tab_title = tab_title,
+            .needs_attention = needs_attention,
         };
     }
 
@@ -853,6 +1197,13 @@ pub const Window = extern struct {
                 self,
                 .{},
             );
+            _ = gobject.Object.signals.notify.connect(
+                surface,
+                *Self,
+                surfacePwdChanged,
+                self,
+                .{ .detail = "pwd" },
+            );
 
             // If we've never had a surface initialize yet, then we register
             // this signal. Its theoretically possible to launch multiple surfaces
@@ -945,7 +1296,7 @@ pub const Window = extern struct {
         return self.private().config;
     }
 
-    /// Get the tab view for this window.
+    /// Get the tab view of the focused category.
     pub fn getTabView(self: *Self) *adw.TabView {
         return self.private().tab_view;
     }
@@ -971,6 +1322,7 @@ pub const Window = extern struct {
             self.isMaximized() or
             self.isFullscreen() or
             self.isTiled()) return false;
+        if (self.private().categories.items.len != 1) return false;
         if (self.getTabView().getNPages() != 1) return false;
         const tree = ext.getAncestor(
             SplitTree,
@@ -1047,6 +1399,7 @@ pub const Window = extern struct {
     /// Get the currently selected tab as a Tab object.
     fn getSelectedTab(self: *Self) ?*Tab {
         const priv = self.private();
+        if (priv.categories.items.len == 0) return null;
         const page = priv.tab_view.getSelectedPage() orelse return null;
         const child = page.getChild();
         assert(gobject.ext.isA(child, Tab));
@@ -1055,18 +1408,20 @@ pub const Window = extern struct {
 
     /// Returns true if this window needs confirmation before quitting.
     fn getNeedsConfirmQuit(self: *Self) bool {
-        const priv = self.private();
-        const n = priv.tab_view.getNPages();
-        assert(n >= 0);
+        for (self.private().categories.items) |category| {
+            const tab_view = category.tab_view;
+            const n = tab_view.getNPages();
+            assert(n >= 0);
 
-        for (0..@intCast(n)) |i| {
-            const page = priv.tab_view.getNthPage(@intCast(i));
-            const child = page.getChild();
-            const tab = gobject.ext.cast(Tab, child) orelse {
-                log.warn("unexpected non-Tab child in tab view", .{});
-                continue;
-            };
-            if (tab.getNeedsConfirmQuit()) return true;
+            for (0..@intCast(n)) |i| {
+                const page = tab_view.getNthPage(@intCast(i));
+                const child = page.getChild();
+                const tab = gobject.ext.cast(Tab, child) orelse {
+                    log.warn("unexpected non-Tab child in tab view", .{});
+                    continue;
+                };
+                if (tab.getNeedsConfirmQuit()) return true;
+            }
         }
 
         return false;
@@ -1122,6 +1477,9 @@ pub const Window = extern struct {
     fn getTabsAutohide(self: *Self) bool {
         const priv = self.private();
         const config = if (priv.config) |v| v.get() else return true;
+
+        // The focused category's tabs are always shown next to other categories.
+        if (priv.categories.items.len > 1) return false;
 
         return switch (config.@"gtk-titlebar-style") {
             // If the titlebar style is tabs we cannot autohide.
@@ -1413,6 +1771,49 @@ pub const Window = extern struct {
         dialog.present(self.as(gtk.Widget));
     }
 
+    /// Prompt for the title of the focused category. Returns false if there is
+    /// only one, since its title isn't shown.
+    pub fn promptCategoryTitle(self: *Self) bool {
+        const priv = self.private();
+        if (priv.categories.items.len <= 1) return false;
+        const index = self.categoryIndex(priv.tab_view) orelse return false;
+        priv.prompt_category = priv.tab_view;
+
+        const dialog = TitleDialog.new(
+            .category,
+            describeCategory(priv.categories.items[index]).title,
+        );
+        _ = TitleDialog.signals.set.connect(
+            dialog,
+            *Self,
+            categoryTitleDialogSet,
+            self,
+            .{},
+        );
+
+        dialog.present(self.as(gtk.Widget));
+        return true;
+    }
+
+    fn categoryTitleDialogSet(
+        _: *TitleDialog,
+        title_: [*:0]const u8,
+        self: *Self,
+    ) callconv(.c) void {
+        const priv = self.private();
+
+        // The category can disappear while the dialog is open.
+        const tab_view = priv.prompt_category orelse return;
+        priv.prompt_category = null;
+        const index = self.categoryIndex(tab_view) orelse return;
+
+        const title = std.mem.span(title_);
+        priv.categories.items[index].setTitleOverride(
+            if (title.len == 0) null else title,
+        );
+        self.syncCategoryBar();
+    }
+
     fn closureTitle(
         _: *Self,
         _: ?*Config,
@@ -1452,6 +1853,13 @@ pub const Window = extern struct {
             priv.handle_active_state_source = null;
         }
 
+        if (priv.empty_categories_source) |v| {
+            if (glib.Source.remove(v) == 0) {
+                log.warn("unable to remove empty categories source", .{});
+            }
+            priv.empty_categories_source = null;
+        }
+
         priv.command_palette.deinit();
 
         if (priv.config) |v| {
@@ -1460,6 +1868,12 @@ pub const Window = extern struct {
         }
 
         priv.tab_bindings.setSource(null);
+
+        // The tab views are about to be destroyed. Forgetting them first
+        // makes us ignore the changes to their pages.
+        for (priv.categories.items) |*category| category.setTitleOverride(null);
+        priv.categories.clearAndFree(Application.default().allocator());
+        priv.prompt_category = null;
 
         gtk.Widget.disposeTemplate(
             self.as(gtk.Widget),
@@ -1609,6 +2023,12 @@ pub const Window = extern struct {
         // Always note our timer is removed
         self.private().tab_overview_focus_timer = null;
 
+        // Categories aren't removed while the overview is open. This can
+        // close the window, so keep it alive until we're done.
+        _ = self.ref();
+        defer self.unref();
+        self.removeEmptyCategories();
+
         // Get our currently active surface which should respect the newly
         // selected tab. Grab focus.
         const surface = self.getActiveSurface() orelse return 0;
@@ -1657,7 +2077,15 @@ pub const Window = extern struct {
     /// select the preceding page first.
     fn finishCloseTab(self: *Self, page: *adw.TabPage) void {
         const priv = self.private();
-        const tab_view = priv.tab_view;
+
+        // The page may be in an unfocused category.
+        const tab_view = ext.getAncestor(
+            adw.TabView,
+            page.getChild().as(gtk.Widget),
+        ) orelse {
+            log.warn("tried to close a page that is not in a tab view", .{});
+            return;
+        };
 
         select_preceding: {
             const config = if (priv.config) |v| v.get() else break :select_preceding;
@@ -1747,10 +2175,17 @@ pub const Window = extern struct {
     }
 
     fn tabViewSelectedPage(
-        _: *adw.TabView,
+        tab_view: *adw.TabView,
         _: *gobject.ParamSpec,
         self: *Self,
     ) callconv(.c) void {
+        if (self.categoryIndex(tab_view) == null) return;
+        if (tab_view == self.private().tab_view) self.syncSelectedPage();
+        self.syncCategoryBar();
+    }
+
+    /// Sync our state with the selected page of the focused category.
+    fn syncSelectedPage(self: *Self) void {
         const priv = self.private();
 
         // Always reset our binding source in case we have no pages.
@@ -1788,6 +2223,17 @@ pub const Window = extern struct {
             self,
             .{},
         );
+
+        // Attach listeners for what the category bar shows of the page.
+        inline for (.{ "title", "needs-attention" }) |property| {
+            _ = gobject.Object.signals.notify.connect(
+                page,
+                *Self,
+                tabPageChanged,
+                self,
+                .{ .detail = property },
+            );
+        }
 
         // Attach listeners for the surface.
         //
@@ -1832,6 +2278,16 @@ pub const Window = extern struct {
         _: c_int,
         self: *Self,
     ) callconv(.c) void {
+        _ = gobject.signalHandlersDisconnectMatched(
+            page.as(gobject.Object),
+            .{ .data = true },
+            0,
+            0,
+            null,
+            null,
+            self,
+        );
+
         // We need to get the tab to disconnect the signals.
         const child = page.getChild();
         const tab = gobject.ext.cast(Tab, child) orelse return;
@@ -1864,7 +2320,7 @@ pub const Window = extern struct {
     fn tabViewCreateWindow(
         _: *adw.TabView,
         _: *Self,
-    ) callconv(.c) *adw.TabView {
+    ) callconv(.c) ?*adw.TabView {
         // Create a new window without creating a new tab.
         const win = gobject.ext.newInstance(
             Self,
@@ -1882,21 +2338,65 @@ pub const Window = extern struct {
 
     fn tabCloseRequest(
         tab: *Tab,
+        _: *Self,
+    ) callconv(.c) void {
+        // The tab may be in an unfocused category.
+        const tab_view = ext.getAncestor(
+            adw.TabView,
+            tab.as(gtk.Widget),
+        ) orelse return;
+        const page = tab_view.getPage(tab.as(gtk.Widget));
+        // TODO: connect close page handler to tab to check for confirmation
+        tab_view.closePage(page);
+    }
+
+    fn tabPageChanged(
+        _: *adw.TabPage,
+        _: *gobject.ParamSpec,
         self: *Self,
     ) callconv(.c) void {
-        const priv = self.private();
-        const page = priv.tab_view.getPage(tab.as(gtk.Widget));
-        // TODO: connect close page handler to tab to check for confirmation
-        priv.tab_view.closePage(page);
+        self.syncCategoryBar();
+    }
+
+    fn surfacePwdChanged(
+        _: *Surface,
+        _: *gobject.ParamSpec,
+        self: *Self,
+    ) callconv(.c) void {
+        self.syncCategoryBar();
+    }
+
+    fn categoryClicked(
+        _: *CategoryBar,
+        index: c_uint,
+        self: *Self,
+    ) callconv(.c) void {
+        const categories = self.private().categories.items;
+        if (index < categories.len) self.focusCategory(categories[index].tab_view);
     }
 
     fn tabViewNPages(
-        _: *adw.TabView,
+        tab_view: *adw.TabView,
         _: *gobject.ParamSpec,
         self: *Self,
     ) callconv(.c) void {
         const priv = self.private();
-        if (priv.tab_view.getNPages() == 0) {
+        if (self.categoryIndex(tab_view) == null) return;
+        if (tab_view.getNPages() == 0) {
+            if (priv.categories.items.len > 1) {
+                // Remove the category once the tab view and the tab bar are
+                // done with the page, but before the next frame is drawn.
+                if (priv.empty_categories_source == null) {
+                    priv.empty_categories_source = glib.idleAddFull(
+                        glib.PRIORITY_HIGH_IDLE,
+                        onRemoveEmptyCategories,
+                        self,
+                        null,
+                    );
+                }
+                return;
+            }
+
             // If we have no pages left then we want to close window.
 
             // If the tab overview is open, then we don't close the window
@@ -1906,8 +2406,12 @@ pub const Window = extern struct {
             if (priv.tab_overview.getOpen() != 0) return;
 
             self.as(gtk.Window).close();
+            return;
         }
+
+        self.syncCategoryBar();
     }
+
     fn setupTabMenu(
         _: *adw.TabView,
         page: ?*adw.TabPage,
@@ -1982,10 +2486,16 @@ pub const Window = extern struct {
         };
 
         // Get the page that contains this tab
-        const priv = self.private();
-        const tab_view = priv.tab_view;
+        const tab_view = ext.getAncestor(
+            adw.TabView,
+            tab.as(gtk.Widget),
+        ) orelse {
+            log.warn("present request tab is not in a tab view", .{});
+            return;
+        };
         const page = tab_view.getPage(tab.as(gtk.Widget));
         tab_view.setSelectedPage(page);
+        if (tab_view != self.private().tab_view) self.focusCategory(tab_view);
 
         // Grab focus
         surface.grabFocus();
@@ -2376,6 +2886,7 @@ pub const Window = extern struct {
         pub const Instance = Self;
 
         fn init(class: *Class) callconv(.c) void {
+            gobject.ext.ensureType(CategoryBar);
             gobject.ext.ensureType(DebugWarning);
             gobject.ext.ensureType(SplitTree);
             gobject.ext.ensureType(Surface);
@@ -2408,8 +2919,11 @@ pub const Window = extern struct {
 
             // Bindings
             class.bindTemplateChildPrivate("tab_overview", .{});
+            class.bindTemplateChildPrivate("category_bar", .{});
             class.bindTemplateChildPrivate("tab_bar", .{});
-            class.bindTemplateChildPrivate("tab_view", .{});
+            class.bindTemplateChildPrivate("tab_row", .{});
+            class.bindTemplateChildPrivate("category_stack", .{});
+            class.bindTemplateChildPrivate("tab_context_menu", .{});
             class.bindTemplateChildPrivate("toolbar", .{});
             class.bindTemplateChildPrivate("toast_overlay", .{});
 
@@ -2419,13 +2933,7 @@ pub const Window = extern struct {
             class.bindTemplateCallback("overview_create_tab", &tabOverviewCreateTab);
             class.bindTemplateCallback("overview_notify_open", &tabOverviewOpen);
             class.bindTemplateCallback("close_request", &windowCloseRequest);
-            class.bindTemplateCallback("close_page", &tabViewClosePage);
-            class.bindTemplateCallback("page_attached", &tabViewPageAttached);
-            class.bindTemplateCallback("page_detached", &tabViewPageDetached);
-            class.bindTemplateCallback("setup_tab_menu", &setupTabMenu);
-            class.bindTemplateCallback("tab_create_window", &tabViewCreateWindow);
-            class.bindTemplateCallback("notify_n_pages", &tabViewNPages);
-            class.bindTemplateCallback("notify_selected_page", &tabViewSelectedPage);
+            class.bindTemplateCallback("category_clicked", &categoryClicked);
             class.bindTemplateCallback("notify_config", &propConfig);
             class.bindTemplateCallback("notify_fullscreened", &propFullscreened);
             class.bindTemplateCallback("notify_is_active", &propIsActive);

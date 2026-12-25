@@ -590,6 +590,41 @@ pub const Action = union(enum) {
     /// Move a tab to a new window.
     move_tab_to_new_window,
 
+    /// Open a new tab in a new category, placed after the current category.
+    ///
+    /// Categories group the tabs of a window. The other tab actions, such as
+    /// `next_tab` and `goto_tab`, apply to the tabs of the current category.
+    ///
+    /// Only implemented on Linux.
+    new_category,
+
+    /// Go to the previous category, wrapping around to the last one.
+    ///
+    /// Only implemented on Linux.
+    previous_category,
+
+    /// Go to the next category, wrapping around to the first one.
+    ///
+    /// Only implemented on Linux.
+    next_category,
+
+    /// Move the current category by a relative offset, wrapping around at
+    /// either end. Negative values move it backwards.
+    ///
+    /// Only implemented on Linux.
+    move_category: isize,
+
+    /// Move the current tab to another category, and go to it there. The
+    /// category is given as an offset from the current one, wrapping around at
+    /// either end. For example, `move_tab_to_category:-1` moves the tab to the
+    /// previous category.
+    ///
+    /// The tab is placed after the selected tab of that category. A category
+    /// disappears when its last tab is moved out of it.
+    ///
+    /// Only implemented on Linux.
+    move_tab_to_category: isize,
+
     /// Toggle the tab overview.
     ///
     /// This is only supported on Linux and when the system's libadwaita
@@ -611,6 +646,12 @@ pub const Action = union(enum) {
     ///
     /// Only implemented on Linux.
     prompt_window_title,
+
+    /// Change the title of the current category via a pop-up prompt. By
+    /// default, a category is named after the directory of its selected tab.
+    ///
+    /// Only implemented on Linux.
+    prompt_category_title,
 
     /// Set the title for the current focused surface.
     ///
@@ -1423,6 +1464,7 @@ pub const Action = union(enum) {
             .prompt_surface_title,
             .prompt_tab_title,
             .prompt_window_title,
+            .prompt_category_title,
             .set_surface_title,
             .set_tab_title,
             .set_window_title,
@@ -1473,6 +1515,11 @@ pub const Action = union(enum) {
             .goto_tab,
             .move_tab,
             .move_tab_to_new_window,
+            .new_category,
+            .previous_category,
+            .next_category,
+            .move_category,
+            .move_tab_to_category,
             .toggle_tab_overview,
             .new_split,
             .goto_split,

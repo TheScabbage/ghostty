@@ -447,6 +447,44 @@ fn actionCommands(action: Action.Key) []const Command {
             .description = i18n.N_("Move the current tab to a new window."),
         }},
 
+        .new_category => comptime &.{.{
+            .action = .new_category,
+            .title = i18n.N_("New Category"),
+            .description = i18n.N_("Open a new tab in a new category."),
+        }},
+
+        .move_category => comptime &.{
+            .{
+                .action = .{ .move_category = -1 },
+                .title = i18n.N_("Move Category Left"),
+                .description = i18n.N_("Move the current category to the left."),
+            },
+            .{
+                .action = .{ .move_category = 1 },
+                .title = i18n.N_("Move Category Right"),
+                .description = i18n.N_("Move the current category to the right."),
+            },
+        },
+
+        .move_tab_to_category => comptime &.{
+            .{
+                .action = .{ .move_tab_to_category = -1 },
+                .title = i18n.N_("Move Tab to Previous Category"),
+                .description = i18n.N_("Move the current tab to the previous category."),
+            },
+            .{
+                .action = .{ .move_tab_to_category = 1 },
+                .title = i18n.N_("Move Tab to Next Category"),
+                .description = i18n.N_("Move the current tab to the next category."),
+            },
+        },
+
+        .prompt_category_title => comptime &.{.{
+            .action = .prompt_category_title,
+            .title = i18n.N_("Change Category Title…"),
+            .description = i18n.N_("Prompt for a new title for the current category."),
+        }},
+
         .toggle_tab_overview => comptime &.{.{
             .action = .toggle_tab_overview,
             .title = i18n.N_("Toggle Tab Overview"),
@@ -768,6 +806,8 @@ fn actionCommands(action: Action.Key) []const Command {
         .previous_tab,
         .next_tab,
         .last_tab,
+        .previous_category,
+        .next_category,
         => comptime &.{},
 
         // No commands for obvious reasons

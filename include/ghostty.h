@@ -673,6 +673,22 @@ typedef enum {
   GHOSTTY_GOTO_TAB_LAST = -3,
 } ghostty_action_goto_tab_e;
 
+// apprt.action.GotoCategory
+typedef enum {
+  GHOSTTY_GOTO_CATEGORY_PREVIOUS,
+  GHOSTTY_GOTO_CATEGORY_NEXT,
+} ghostty_action_goto_category_e;
+
+// apprt.action.MoveCategory
+typedef struct {
+  ssize_t amount;
+} ghostty_action_move_category_s;
+
+// apprt.action.MoveTabToCategory
+typedef struct {
+  ssize_t amount;
+} ghostty_action_move_tab_to_category_s;
+
 // apprt.action.Fullscreen
 typedef enum {
   GHOSTTY_FULLSCREEN_NATIVE,
@@ -736,6 +752,7 @@ typedef enum {
   GHOSTTY_PROMPT_TITLE_SURFACE,
   GHOSTTY_PROMPT_TITLE_TAB,
   GHOSTTY_PROMPT_TITLE_WINDOW,
+  GHOSTTY_PROMPT_TITLE_CATEGORY,
 } ghostty_action_prompt_title_e;
 
 // apprt.action.Pwd.C
@@ -1041,6 +1058,10 @@ typedef enum {
   GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
   GHOSTTY_ACTION_RESIZE_WINDOW,
   GHOSTTY_ACTION_SET_WINDOW_THEME,
+  GHOSTTY_ACTION_NEW_CATEGORY,
+  GHOSTTY_ACTION_GOTO_CATEGORY,
+  GHOSTTY_ACTION_MOVE_CATEGORY,
+  GHOSTTY_ACTION_MOVE_TAB_TO_CATEGORY,
 } ghostty_action_tag_e;
 
 typedef union {
@@ -1086,6 +1107,9 @@ typedef union {
   ghostty_action_readonly_e readonly;
   ghostty_action_open_config_e open_config;
   ghostty_action_window_theme_e set_window_theme;
+  ghostty_action_goto_category_e goto_category;
+  ghostty_action_move_category_s move_category;
+  ghostty_action_move_tab_to_category_s move_tab_to_category;
 } ghostty_action_u;
 
 typedef struct {

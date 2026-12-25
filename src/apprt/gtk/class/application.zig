@@ -724,6 +724,12 @@ pub const Application = extern struct {
 
             .goto_tab => return Action.gotoTab(target, value),
 
+            .goto_category => return Action.gotoCategory(target, value),
+
+            .move_category => return Action.moveCategory(target, value),
+
+            .move_tab_to_category => return Action.moveTabToCategory(target, value),
+
             .initial_size => return Action.initialSize(target, value),
 
             .inspector => return Action.controlInspector(target, value),
@@ -746,6 +752,8 @@ pub const Application = extern struct {
             .new_split => return Action.newSplit(target, value),
 
             .new_tab => return Action.newTab(target, .none),
+
+            .new_category => return Action.newCategory(target),
 
             .new_window => try Action.newWindow(
                 self,
@@ -2373,6 +2381,88 @@ const Action = struct {
         }
     }
 
+    pub fn gotoCategory(
+        target: apprt.Target,
+        category: apprt.action.GotoCategory,
+    ) bool {
+        switch (target) {
+            .app => return false,
+            .surface => |core| {
+                const surface = core.rt_surface.surface;
+                const window = ext.getAncestor(
+                    Window,
+                    surface.as(gtk.Widget),
+                ) orelse {
+                    log.warn("surface is not in a window, ignoring goto_category", .{});
+                    return false;
+                };
+
+                return window.selectCategory(category);
+            },
+        }
+    }
+
+    pub fn moveCategory(
+        target: apprt.Target,
+        value: apprt.action.MoveCategory,
+    ) bool {
+        switch (target) {
+            .app => return false,
+            .surface => |core| {
+                const surface = core.rt_surface.surface;
+                const window = ext.getAncestor(
+                    Window,
+                    surface.as(gtk.Widget),
+                ) orelse {
+                    log.warn("surface is not in a window, ignoring move_category", .{});
+                    return false;
+                };
+
+                return window.moveCategory(surface, value.amount);
+            },
+        }
+    }
+
+    pub fn moveTabToCategory(
+        target: apprt.Target,
+        value: apprt.action.MoveTabToCategory,
+    ) bool {
+        switch (target) {
+            .app => return false,
+            .surface => |core| {
+                const surface = core.rt_surface.surface;
+                const window = ext.getAncestor(
+                    Window,
+                    surface.as(gtk.Widget),
+                ) orelse {
+                    log.warn("surface is not in a window, ignoring move_tab_to_category", .{});
+                    return false;
+                };
+
+                return window.moveTabToCategory(surface, value.amount);
+            },
+        }
+    }
+
+    pub fn newCategory(target: apprt.Target) bool {
+        switch (target) {
+            .app => return false,
+            .surface => |core| {
+                const surface = core.rt_surface.surface;
+                const window = ext.getAncestor(
+                    Window,
+                    surface.as(gtk.Widget),
+                ) orelse {
+                    log.warn("surface is not in a window, ignoring new_category", .{});
+                    return false;
+                };
+
+                window.newCategory(core);
+                return true;
+            },
+        }
+    }
+
     pub fn gotoWindow(direction: apprt.action.GotoWindow) bool {
         const glist = gtk.Window.listToplevels();
         defer glist.free();
@@ -2807,6 +2897,22 @@ const Action = struct {
                         };
                         win.promptWindowTitle();
                         return true;
+                    },
+                }
+            },
+            .category => {
+                switch (target) {
+                    .app => return false,
+                    .surface => |v| {
+                        const surface = v.rt_surface.surface;
+                        const win = ext.getAncestor(
+                            Window,
+                            surface.as(gtk.Widget),
+                        ) orelse {
+                            log.warn("surface is not in a window, ignoring prompt_category_title", .{});
+                            return false;
+                        };
+                        return win.promptCategoryTitle();
                     },
                 }
             },
